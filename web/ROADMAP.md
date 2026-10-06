@@ -20,6 +20,7 @@ React + Vite dashboard for open-gait: WebSocket metrics, skeleton overlay, recor
 - [x] Live camera preview under the skeleton (JPEG from backend WS)
 - [x] Detector ROI rectangle on the canvas (debug alignment)
 - [x] Metric history charts (knee / lean / overstride; frontal set when front/back)
+- [x] FIT compare overlay (cadence Δ on cadence card + end-of-run summary)
 
 ## Next
 

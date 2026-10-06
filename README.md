@@ -20,11 +20,12 @@ Camera (60 FPS) ──► Detector ROI ──► Landmark pose (33 pts)
 
 ## Features
 
-- Live capture or **scripted synthetic demo** (no camera / models required)
+- Live capture, **offline video** (`--video`, ffmpeg), or **scripted synthetic demo**
 - BlazePose person detector + oriented ROI + landmark ONNX
 - **Multi-view form**: side (sagittal) and front / back (frontal plane)
 - Side metrics: cadence (SPM), knee flexion, torso lean, overstride (px / cm)
 - Front/back metrics: hip drop, trunk lateral lean, knee valgus, crossover
+- **FIT compare** (`--fit`): align Garmin/ANT+ cadence (and HR/speed) to camera or video time
 - Throttled JPEG preview + skeleton overlay (toggle video off for privacy)
 - Side-view calibration (`--facing`, `--height-cm`)
 - Web UI view switcher (sends `set_view` over WebSocket)
@@ -65,18 +66,23 @@ Open http://localhost:5173. Use the header **Side / Front / Back** control durin
 
 ONNX weights are **not committed** (see `*.onnx` in `.gitignore`). They are large binaries (~26 MB total) and come from an upstream conversion of MediaPipe models.
 
-**Download them once** (only needed for live camera analysis):
+**Download once** (only needed for ONNX inference):
 
 ```bash
-./scripts/fetch-model.sh
+./scripts/fetch-model.sh            # BlazePose (default)
+./scripts/fetch-model.sh movenet    # MoveNet Lightning
+./scripts/fetch-model.sh yolo       # YOLOv8n-pose
+./scripts/fetch-model.sh all
 ```
 
-| File | Role |
-| --- | --- |
-| `models/blazepose_landmark_full.onnx` | 33 body landmarks |
-| `models/pose_detection.onnx` | Person detector → ROI |
+| File | Backend | Role |
+| --- | --- | --- |
+| `models/blazepose_landmark_full.onnx` | blazepose | 33 body landmarks |
+| `models/pose_detection.onnx` | blazepose | Person detector → ROI |
+| `models/movenet_lightning.onnx` | movenet | COCO-17 full-frame |
+| `models/yolov8n-pose.onnx` | yolo | COCO-17 full-frame |
 
-Source: [bolducmanuel/blaze_models_onnxruntime](https://github.com/bolducmanuel/blaze_models_onnxruntime). More detail in [`models/README.md`](models/README.md).
+Sources: [blaze_models_onnxruntime](https://github.com/bolducmanuel/blaze_models_onnxruntime), [Xenova MoveNet](https://huggingface.co/Xenova/movenet-singlepose-lightning), [Xenova YOLOv8-pose](https://huggingface.co/Xenova/yolov8-pose-onnx). Detail in [`models/README.md`](models/README.md).
 
 ## Requirements
 
@@ -84,6 +90,7 @@ Source: [bolducmanuel/blaze_models_onnxruntime](https://github.com/bolducmanuel/
 - Node.js 20+ (for the dashboard)
 - Camera permission for your terminal app when using `--live` (macOS: System Settings → Privacy & Security → Camera)
 - Optional: `--features camera,onnx` for live inference
+- Optional: [ffmpeg](https://ffmpeg.org/) on `PATH` for `--video` (uses `ffmpeg` + `ffprobe`)
 
 ## Quick start
 
@@ -113,16 +120,51 @@ cargo run --release --features camera,onnx -- \
 
 Metrics stream on **`ws://127.0.0.1:8080`**. Switch **Side / Front / Back** in the dashboard header to change which plane is analysed (no restart needed).
 
+### Offline video + FIT compare
+
+Decode a recording with ffmpeg (batch by default; use `--realtime` to pace to native FPS). Optionally overlay a `.fit` activity for cadence delta in the dashboard.
+
+```bash
+# Batch-analyse a treadmill clip (needs models + ffmpeg)
+cargo run --release --features onnx -- \
+  --video ~/Movies/run.mp4 \
+  --model models/blazepose_landmark_full.onnx \
+  --detector models/pose_detection.onnx \
+  --view side --facing right --height-cm 175 \
+  --preview-fps 12
+
+# Same clip vs a Garmin / watch FIT (align timelines with --fit-offset-secs)
+cargo run --release --features onnx -- \
+  --video ~/Movies/run.mp4 \
+  --fit ~/Activities/Activity.fit \
+  --fit-offset-secs 0 \
+  --model models/blazepose_landmark_full.onnx \
+  --detector models/pose_detection.onnx \
+  --preview-fps 12
+
+# Live camera + FIT (watch and camera started together, or tune offset)
+cargo run --release --features camera,onnx -- \
+  --live --fit ~/Activities/Activity.fit \
+  --model models/blazepose_landmark_full.onnx \
+  --detector models/pose_detection.onnx
+```
+
+Each `gait_metrics` frame may include a `fit` object (`cadence_spm`, `heart_rate_bpm`, `speed_mps`, `cadence_delta_spm`). When the video ends (or the process exits), a `fit_summary` message reports mean absolute cadence error.
+
 Useful flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--demo` | Scripted synthetic reel (also default without `--live` / `--model`) |
+| `--demo` | Scripted synthetic reel (also default without `--live` / `--video` / `--model`) |
 | `--live` | Use webcam (needs `--features camera`) |
+| `--video PATH` | Offline file via ffmpeg (mutually exclusive with `--live`) |
+| `--realtime` | Pace `--video` to native FPS (default: decode ASAP) |
+| `--fit PATH` | Garmin / ANT+ `.fit` for cadence compare |
+| `--fit-offset-secs` | Add to camera/video time when sampling FIT (`t_fit = t_cam + offset`) |
 | `--list-cameras` | Print device indexes and exit |
 | `--device N` | Camera index (default `0`) |
-| `--backend blazepose\|movenet\|yolo` | Pose family (`movenet`/`yolo` remap-ready, ONNX not wired yet) |
-| `--model` / `--detector` | Landmark + detector ONNX paths |
+| `--backend blazepose\|movenet\|yolo` | Pose family (MoveNet/YOLO remap COCO-17 → BlazePose-33) |
+| `--model` / `--detector` | Landmark ONNX (+ BlazePose detector; unused for movenet/yolo) |
 | `--no-filter` | Disable One Euro landmark smoothing |
 | `--filter-min-cutoff` / `--filter-beta` | Tune One Euro filter |
 | `--view side\|front\|back` | Initial camera viewpoint (override from web UI) |
@@ -147,11 +189,14 @@ Open http://localhost:5173 — it connects to the local WebSocket automatically.
 open-gait/
 ├── src/                 # Rust binary
 │   ├── main.rs          # CLI, WS server, pipeline
-│   ├── camera.rs        # Capture (live / synthetic)
+│   ├── camera.rs        # Capture (live / synthetic / video)
+│   ├── video.rs         # Offline file decode via ffmpeg
+│   ├── fit.rs           # FIT import + cadence compare
 │   ├── demo.rs          # Scripted gait reel + stick-figure frames
 │   ├── filter.rs        # One Euro landmark temporal filter
-│   ├── pose.rs          # ONNX detector + landmarks
+│   ├── pose.rs          # BlazePose ONNX + synthetic estimator
 │   ├── pose_backend.rs  # Backend selector + COCO→BlazePose remap
+│   ├── pose_coco.rs     # MoveNet / YOLO-Pose ONNX (COCO-17)
 │   ├── biomechanics.rs  # Side + frontal metrics
 │   ├── view.rs          # CameraView (side/front/back)
 │   ├── calibration.rs   # Facing + px→cm

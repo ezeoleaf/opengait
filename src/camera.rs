@@ -4,8 +4,10 @@
 //! hardware. Enable the `camera` feature for live capture via `nokhwa`.
 
 use crate::demo;
+use crate::video::VideoFileSource;
 use crate::view::CameraView;
 use anyhow::Result;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -115,8 +117,13 @@ impl FrameSource for SyntheticCamera {
 pub fn open_capture(
     config: CaptureConfig,
     prefer_live: bool,
+    video: Option<PathBuf>,
+    video_realtime: bool,
     view: Arc<Mutex<CameraView>>,
 ) -> Result<Box<dyn FrameSource>> {
+    if let Some(path) = video {
+        return Ok(Box::new(VideoFileSource::open(path, video_realtime)?));
+    }
     if prefer_live {
         #[cfg(feature = "camera")]
         {

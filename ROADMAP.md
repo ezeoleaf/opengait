@@ -24,22 +24,23 @@ Real-time running gait analysis: camera → BlazePose ONNX → biomechanics → 
 - [x] One Euro landmark temporal filter (before biomechanics; `--no-filter` to disable)
 - [x] Camera device picker (`--list-cameras`) + clearer macOS permission errors
 - [x] Pose backend selector (`--backend blazepose|movenet|yolo`) + COCO→BlazePose remap
+- [x] MoveNet Lightning + YOLOv8n-pose ONNX backends (`pose_coco`, full-frame)
+- [x] Offline video file input (`--video`, ffmpeg) for batch analysis
+- [x] FIT import (`--fit`) with cadence compare vs camera / video
 - [x] JSON line stream on stdout + `ws://127.0.0.1:8080` metrics broadcast
 - [x] Frame width/height in WS envelope for dashboard scaling
-- [x] `scripts/fetch-model.sh` for landmark + detector ONNX
+- [x] `scripts/fetch-model.sh` for BlazePose / MoveNet / YOLO ONNX
 - [x] Unit tests for core biomechanics helpers
 - [x] README with architecture overview + quickstart
 
 ## Next
 
-- [ ] Wire MoveNet / YOLO-Pose ONNX graphs into `pose_backend` (remap already landed)
 - [ ] Tauri / sidecar packaging for a single native install
 - [ ] Homebrew formula via `homebrew-tap`
 
 ## Later
 
 - [ ] Multi-person select (treadmill lane / closest ROI)
-- [ ] Offline video file input (`--video run.mp4`) for batch analysis
 - [ ] Session recording to disk (JSONL + contact-frame stills)
 - [ ] Benchmarks: target sustained 60 FPS @ 720p on Apple Silicon
 - [ ] Optional GPU EP for `ort` (CoreML / CUDA)

@@ -8,7 +8,7 @@
 use crate::biomechanics::PoseFrame;
 use crate::camera::Frame;
 use crate::demo;
-use crate::pose_backend::{unsupported_backend, PoseBackendKind};
+use crate::pose_backend::PoseBackendKind;
 use crate::view::CameraView;
 use anyhow::{bail, Result};
 use std::sync::{Arc, Mutex};
@@ -62,10 +62,6 @@ pub fn open_estimator(
     backend: PoseBackendKind,
 ) -> Result<Box<dyn PoseEstimator>> {
     match backend {
-        PoseBackendKind::MoveNet | PoseBackendKind::YoloPose => {
-            unsupported_backend(backend)?;
-            unreachable!()
-        }
         PoseBackendKind::BlazePose => match model_path {
             Some(path) => {
                 #[cfg(feature = "onnx")]
@@ -84,6 +80,46 @@ pub fn open_estimator(
             }
             None => Ok(Box::new(SyntheticPose::new(view, fps))),
         },
+        PoseBackendKind::MoveNet => {
+            let path = model_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--backend movenet requires --model path/to/movenet_lightning.onnx \
+                     (run ./scripts/fetch-model.sh movenet)"
+                )
+            })?;
+            #[cfg(feature = "onnx")]
+            {
+                let _ = (detector_path, view, fps);
+                return Ok(Box::new(crate::pose_coco::MoveNetPose::load(path)?));
+            }
+            #[cfg(not(feature = "onnx"))]
+            {
+                let _ = (path, detector_path, view, fps);
+                bail!(
+                    "MoveNet requires `--features onnx`. Rebuild with that feature enabled."
+                );
+            }
+        }
+        PoseBackendKind::YoloPose => {
+            let path = model_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--backend yolo requires --model path/to/yolov8n-pose.onnx \
+                     (run ./scripts/fetch-model.sh yolo)"
+                )
+            })?;
+            #[cfg(feature = "onnx")]
+            {
+                let _ = (detector_path, view, fps);
+                return Ok(Box::new(crate::pose_coco::YoloPose::load(path)?));
+            }
+            #[cfg(not(feature = "onnx"))]
+            {
+                let _ = (path, detector_path, view, fps);
+                bail!(
+                    "YOLO-Pose requires `--features onnx`. Rebuild with that feature enabled."
+                );
+            }
+        }
     }
 }
 

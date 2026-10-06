@@ -62,8 +62,26 @@ export interface MetricHistoryPoint {
   crossover: number | null
 }
 
+export interface FitCompare {
+  cadence_spm?: number | null
+  heart_rate_bpm?: number | null
+  speed_mps?: number | null
+  /** Camera cadence − FIT cadence. */
+  cadence_delta_spm?: number | null
+}
+
+export interface FitSummary {
+  fit_path: string
+  samples: number
+  duration_secs: number
+  mean_fit_cadence_spm?: number | null
+  mean_camera_cadence_spm?: number | null
+  mean_abs_cadence_delta_spm?: number | null
+  compared_frames: number
+}
+
 export interface MetricsMessage {
-  type: 'gait_metrics' | 'session'
+  type: 'gait_metrics' | 'session' | 'fit_summary'
   metrics?: GaitMetrics
   frame_width?: number
   frame_height?: number
@@ -71,6 +89,8 @@ export interface MetricsMessage {
   facing?: 'left' | 'right' | 'auto'
   preview?: boolean
   cm_per_px?: number | null
+  fit?: FitCompare | null
+  summary?: FitSummary
   /** Base64 JPEG (no data-URL prefix). */
   frame?: string
 }

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Area, AreaChart, ResponsiveContainer, YAxis } from 'recharts'
-import type { CameraView, GaitMetrics } from '../types/gait'
+import type { CameraView, FitCompare, GaitMetrics } from '../types/gait'
 import { StatusBadge } from './StatusBadge'
 import {
   cadenceStatus,
@@ -18,6 +18,7 @@ interface MetricCardsProps {
   metrics: GaitMetrics | null
   cadenceHistory: Array<{ t: number; spm: number }>
   view: CameraView
+  fit?: FitCompare | null
 }
 
 function Card({
@@ -57,9 +58,11 @@ function fmtDeg(v: number | null | undefined, signed = true): string {
   return `${s}${v.toFixed(1)}`
 }
 
-export function MetricCards({ metrics, cadenceHistory, view }: MetricCardsProps) {
+export function MetricCards({ metrics, cadenceHistory, view, fit }: MetricCardsProps) {
   const frontal = view === 'front' || view === 'back'
   const cadence = metrics?.cadence_spm ?? null
+  const fitCadence = fit?.cadence_spm ?? null
+  const delta = fit?.cadence_delta_spm ?? null
 
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
@@ -68,7 +71,11 @@ export function MetricCards({ metrics, cadenceHistory, view }: MetricCardsProps)
         value={cadence != null ? cadence.toFixed(0) : '—'}
         unit="SPM"
         status={cadenceStatus(cadence)}
-        detail="Target band 170–190"
+        detail={
+          fitCadence != null
+            ? `FIT ${fitCadence.toFixed(0)} SPM${delta != null ? ` · Δ ${delta > 0 ? '+' : ''}${delta.toFixed(0)}` : ''}`
+            : 'Target band 170–190'
+        }
       >
         <div className="mt-3 h-12">
           <ResponsiveContainer width="100%" height="100%">

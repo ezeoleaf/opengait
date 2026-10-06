@@ -20,6 +20,17 @@ run:
 	  --height-cm 175 \
 	  --preview-fps 12
 
+# Usage: make video VIDEO=~/Movies/run.mp4 [FIT=~/Activities/Activity.fit]
+video:
+	cargo run --release --features onnx -- \
+	  --video "$(VIDEO)" \
+	  $(if $(FIT),--fit "$(FIT)",) \
+	  --model models/blazepose_landmark_full.onnx \
+	  --detector models/pose_detection.onnx \
+	  --facing right \
+	  --height-cm 175 \
+	  --preview-fps 12
+
 clean:
 	cargo clean
 
@@ -38,4 +49,4 @@ test:
 web:
 	cd web && npm run dev
 
-.PHONY: demo site list-cameras run clean build clean-release clippy test web
+.PHONY: demo site list-cameras run video clean build clean-release clippy test web

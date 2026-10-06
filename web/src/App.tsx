@@ -68,8 +68,21 @@ export default function App() {
           metrics={stream.latest}
           cadenceHistory={stream.cadenceHistory}
           view={stream.view}
+          fit={stream.fit}
         />
       </div>
+
+      {stream.fitSummary ? (
+        <section className="rounded-lg border border-line bg-panel/50 p-4 font-mono text-sm text-mute">
+          <p className="text-[10px] uppercase tracking-[0.18em] text-neon">FIT compare summary</p>
+          <p className="mt-1 text-ink">
+            {stream.fitSummary.fit_path} · {stream.fitSummary.compared_frames} frames
+            {stream.fitSummary.mean_abs_cadence_delta_spm != null
+              ? ` · mean |Δ cadence| ${stream.fitSummary.mean_abs_cadence_delta_spm.toFixed(1)} SPM`
+              : ''}
+          </p>
+        </section>
+      ) : null}
 
       <MetricHistoryCharts history={stream.metricHistory} view={stream.view} />
 

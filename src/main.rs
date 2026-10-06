@@ -9,15 +9,19 @@ mod calibration;
 mod camera;
 mod demo;
 mod filter;
+mod fit;
 mod pose;
 mod pose_backend;
+mod pose_coco;
 mod preview;
+mod video;
 mod view;
 
 use crate::biomechanics::GaitTracker;
 use crate::calibration::{Calibration, Facing};
 use crate::camera::{list_cameras, open_capture, CaptureConfig};
 use crate::filter::{LandmarkFilter, OneEuroParams};
+use crate::fit::{FitComparator, FitSeries};
 use crate::pose::open_estimator;
 use crate::pose_backend::PoseBackendKind;
 use crate::preview::encode_preview_jpeg;
@@ -27,6 +31,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -57,6 +62,22 @@ struct Args {
     #[arg(long)]
     live: bool,
 
+    /// Offline video file (mp4/mov/…) decoded via ffmpeg — batch analysis.
+    #[arg(long, value_name = "PATH")]
+    video: Option<PathBuf>,
+
+    /// Pace `--video` to its native FPS (default: decode as fast as possible).
+    #[arg(long)]
+    realtime: bool,
+
+    /// Garmin / ANT+ `.fit` activity to compare against camera/video cadence.
+    #[arg(long, value_name = "PATH")]
+    fit: Option<PathBuf>,
+
+    /// Seconds added to camera/video time when sampling the FIT series.
+    #[arg(long, default_value_t = 0.0)]
+    fit_offset_secs: f64,
+
     /// List available camera devices and exit (requires `--features camera`).
     #[arg(long)]
     list_cameras: bool,
@@ -67,16 +88,16 @@ struct Args {
     demo: bool,
 
     /// Pose backend: blazepose (default) | movenet | yolo.
-    /// MoveNet / YOLO remap helpers exist; ONNX graphs are not wired yet.
     #[arg(long, default_value = "blazepose")]
     backend: String,
 
-    /// Optional path to a BlazePose / MoveNet `.onnx` landmark model (`--features onnx`).
+    /// Path to landmark ONNX (`--features onnx`).
+    /// BlazePose / MoveNet Lightning / YOLOv8n-pose depending on `--backend`.
     #[arg(long)]
     model: Option<String>,
 
-    /// Optional BlazePose person detector ONNX. Defaults to `pose_detection.onnx`
-    /// next to `--model` when present.
+    /// Optional BlazePose person detector ONNX (ignored for movenet/yolo).
+    /// Defaults to `pose_detection.onnx` next to `--model` when present.
     #[arg(long)]
     detector: Option<String>,
 
@@ -156,6 +177,8 @@ struct MetricsMessage {
     facing: Facing,
     cm_per_px: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fit: Option<fit::FitCompare>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     frame: Option<String>,
 }
 
@@ -220,12 +243,23 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let use_demo = args.demo || (!args.live && args.model.is_none());
+    if args.live && args.video.is_some() {
+        anyhow::bail!("use either --live or --video, not both");
+    }
+
+    let use_demo =
+        args.demo || (!args.live && args.video.is_none() && args.model.is_none());
     let view_slot = Arc::new(Mutex::new(view));
     let session = Arc::new(Mutex::new(SessionConfig {
         view: Arc::clone(&view_slot),
         facing,
-        height_cm: args.height_cm.or(if use_demo { Some(175.0) } else { None }),
+        height_cm: args
+            .height_cm
+            .or(if use_demo || args.video.is_some() {
+                Some(175.0)
+            } else {
+                None
+            }),
         preview_enabled: args.preview_fps > 0,
     }));
 
@@ -235,6 +269,11 @@ async fn main() -> Result<()> {
         );
     }
     info!("pose backend = {}", backend.as_str());
+
+    let fit_series = match &args.fit {
+        Some(path) => Some(FitSeries::load(path, args.fit_offset_secs)?),
+        None => None,
+    };
 
     let filter_params = OneEuroParams {
         min_cutoff: args.filter_min_cutoff,
@@ -267,6 +306,8 @@ async fn main() -> Result<()> {
     let model = args.model.clone();
     let detector = args.detector.clone();
     let live = args.live;
+    let video = args.video.clone();
+    let video_realtime = args.realtime;
     let window_secs = args.window_secs;
     let stdout_json = args.stdout_json;
     let preview_fps = args.preview_fps;
@@ -283,9 +324,12 @@ async fn main() -> Result<()> {
             let result = run_pipeline(
                 capture_cfg,
                 live,
+                video,
+                video_realtime,
                 model.as_deref(),
                 detector.as_deref(),
                 backend,
+                fit_series,
                 session_pipe,
                 view_pipe,
                 window_secs,
@@ -317,9 +361,12 @@ async fn main() -> Result<()> {
 fn run_pipeline(
     capture_cfg: CaptureConfig,
     live: bool,
+    video: Option<PathBuf>,
+    video_realtime: bool,
     model: Option<&str>,
     detector: Option<&str>,
     backend: PoseBackendKind,
+    fit_series: Option<FitSeries>,
     session: Arc<Mutex<SessionConfig>>,
     view_slot: Arc<Mutex<CameraView>>,
     window_secs: f64,
@@ -331,8 +378,15 @@ fn run_pipeline(
     filter_params: OneEuroParams,
     tx: broadcast::Sender<String>,
 ) -> Result<()> {
-    let fps = capture_cfg.fps;
-    let mut source = open_capture(capture_cfg, live, Arc::clone(&view_slot))?;
+    let is_video = video.is_some();
+    let mut source = open_capture(
+        capture_cfg,
+        live,
+        video,
+        video_realtime,
+        Arc::clone(&view_slot),
+    )?;
+    let fps = source.config().fps;
     let mut estimator = open_estimator(model, detector, Arc::clone(&view_slot), fps, backend)?;
     let mut tracker = GaitTracker::new(window_secs);
     let mut landmark_filter = if filter_enabled {
@@ -340,6 +394,7 @@ fn run_pipeline(
     } else {
         LandmarkFilter::disabled()
     };
+    let mut fit_cmp = FitComparator::new(fit_series);
 
     let (initial_facing, initial_height) = {
         let s = session.lock().unwrap();
@@ -357,13 +412,14 @@ fn run_pipeline(
     let mut last_phase = demo::phase_at(0.0);
 
     info!(
-        "pipeline started ({}x{} @ {} FPS, live={live}, view={:?}, facing={:?}, preview_fps={preview_fps}, filter={})",
+        "pipeline started ({}x{} @ {} FPS, live={live}, video={is_video}, view={:?}, facing={:?}, preview_fps={preview_fps}, filter={}, fit={})",
         source.config().width,
         source.config().height,
         source.config().fps,
         *view_slot.lock().unwrap(),
         initial_facing,
         landmark_filter.is_enabled(),
+        fit_cmp.is_active(),
     );
 
     while let Some(frame) = source.next_frame()? {
@@ -377,17 +433,24 @@ fn run_pipeline(
         }
 
         let mut pose = estimator.estimate(&frame, pipeline_start)?;
+        // For video files, prefer frame-index time so FIT alignment is stable.
+        if is_video {
+            pose.timestamp_secs = frame.frame_index as f64 / fps.max(1) as f64;
+        }
         landmark_filter.apply(&mut pose);
 
-        let phase = demo::phase_at(pose.timestamp_secs);
-        if phase != last_phase {
-            info!("demo phase → {}", phase.label());
-            last_phase = phase;
+        if !is_video {
+            let phase = demo::phase_at(pose.timestamp_secs);
+            if phase != last_phase {
+                info!("demo phase → {}", phase.label());
+                last_phase = phase;
+            }
         }
         if pose.person_detected {
             calibration.update(&pose);
         }
         let metrics = tracker.update(&pose, Some(&calibration), view);
+        let fit = fit_cmp.compare(metrics.timestamp_secs, metrics.cadence_spm);
 
         let include_preview = preview_on
             && preview_period.is_some_and(|p| {
@@ -420,6 +483,7 @@ fn run_pipeline(
             view,
             facing: calibration.resolved_facing,
             cm_per_px: calibration.cm_per_px,
+            fit,
             frame: frame_b64,
         };
 
@@ -430,6 +494,28 @@ fn run_pipeline(
         }
 
         let _ = tx.send(serde_json::to_string(&msg)?);
+    }
+
+    if let Some(summary) = fit_cmp.summary() {
+        info!(
+            "FIT compare done: frames={} mean|Δcadence|={:?} SPM (camera mean={:?}, fit mean={:?})",
+            summary.compared_frames,
+            summary.mean_abs_cadence_delta_spm,
+            summary.mean_camera_cadence_spm,
+            summary.mean_fit_cadence_spm,
+        );
+        let envelope = serde_json::json!({
+            "type": "fit_summary",
+            "summary": summary,
+        });
+        if stdout_json {
+            println!("{envelope}");
+        }
+        let _ = tx.send(envelope.to_string());
+    }
+
+    if is_video {
+        info!("video ended — pipeline complete");
     }
 
     Ok(())

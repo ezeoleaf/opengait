@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   CameraView,
   ConnectionStatus,
+  FitCompare,
+  FitSummary,
   GaitMetrics,
   MetricHistoryPoint,
   MetricsMessage,
@@ -43,6 +45,8 @@ export interface GaitStreamState {
   previewEnabled: boolean
   facing: 'left' | 'right' | 'auto' | null
   cmPerPx: number | null
+  fit: FitCompare | null
+  fitSummary: FitSummary | null
   history: GaitMetrics[]
   cadenceHistory: Array<{ t: number; spm: number }>
   metricHistory: MetricHistoryPoint[]
@@ -73,6 +77,8 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
   const [previewEnabled, setPreviewState] = useState<boolean>(() => readStoredPreview())
   const [facing, setFacing] = useState<'left' | 'right' | 'auto' | null>(null)
   const [cmPerPx, setCmPerPx] = useState<number | null>(null)
+  const [fit, setFit] = useState<FitCompare | null>(null)
+  const [fitSummary, setFitSummary] = useState<FitSummary | null>(null)
   const [history, setHistory] = useState<GaitMetrics[]>([])
   const [cadenceHistory, setCadenceHistory] = useState<Array<{ t: number; spm: number }>>([])
   const [metricHistory, setMetricHistory] = useState<MetricHistoryPoint[]>([])
@@ -97,6 +103,10 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
         if (msg.facing) setFacing(msg.facing)
         return
       }
+      if (msg.type === 'fit_summary') {
+        if (msg.summary) setFitSummary(msg.summary)
+        return
+      }
 
       const m = msg.metrics
       if (!m) return
@@ -109,6 +119,7 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
       }
       if (msg.facing) setFacing(msg.facing)
       if (msg.cm_per_px != null) setCmPerPx(msg.cm_per_px)
+      if (msg.fit) setFit(msg.fit)
       if (previewRef.current && msg.frame) {
         const dataUrl = msg.frame.startsWith('data:')
           ? msg.frame
@@ -216,7 +227,7 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
           const raw = typeof ev.data === 'string' ? ev.data : null
           if (!raw) return
           const msg = JSON.parse(raw) as MetricsMessage
-          if (msg.type === 'session') {
+          if (msg.type === 'session' || msg.type === 'fit_summary') {
             applyMessage(msg)
             return
           }
@@ -291,6 +302,8 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
     previewEnabled,
     facing,
     cmPerPx,
+    fit,
+    fitSummary,
     history,
     cadenceHistory,
     metricHistory,

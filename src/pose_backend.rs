@@ -1,11 +1,10 @@
 //! Alternate pose backends behind the shared [`crate::pose::PoseEstimator`] trait.
 //!
-//! - **blazepose** — current production path (detector ROI + 33 landmarks).
-//! - **movenet** / **yolo** — COCO-17 remapping helpers are ready; ONNX graphs
-//!   are not wired yet (selecting them returns a clear error).
+//! - **blazepose** — detector ROI + 33 landmarks ([`crate::pose::OnnxPose`]).
+//! - **movenet** / **yolo** — full-frame COCO-17 ONNX → [`coco17_to_blazepose33`]
+//!   (see [`crate::pose_coco`]).
 
 use crate::biomechanics::{Keypoint, Landmark};
-use anyhow::{bail, Result};
 
 /// Which landmark model family to load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,12 +37,15 @@ impl PoseBackendKind {
 /// COCO / MoveNet / YOLO-Pose 17-keypoint indices.
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
-#[allow(dead_code)] // used by upcoming MoveNet / YOLO ONNX loaders + tests
 pub enum CocoLandmark {
     Nose = 0,
+    #[allow(dead_code)]
     LeftEye = 1,
+    #[allow(dead_code)]
     RightEye = 2,
+    #[allow(dead_code)]
     LeftEar = 3,
+    #[allow(dead_code)]
     RightEar = 4,
     LeftShoulder = 5,
     RightShoulder = 6,
@@ -63,7 +65,6 @@ pub enum CocoLandmark {
 ///
 /// Unmapped BlazePose slots (face mesh extras, hands detail, feet) stay at
 /// zero confidence so gait metrics that need heels/toes fall back gracefully.
-#[allow(dead_code)] // used by upcoming MoveNet / YOLO ONNX loaders + tests
 pub fn coco17_to_blazepose33(coco: &[Keypoint]) -> Vec<Keypoint> {
     let mut out = vec![Keypoint::new(0.0, 0.0, 0.0); 33];
     let get = |i: CocoLandmark| coco.get(i as usize).copied().unwrap_or(Keypoint::new(0.0, 0.0, 0.0));
@@ -97,16 +98,6 @@ pub fn coco17_to_blazepose33(coco: &[Keypoint]) -> Vec<Keypoint> {
     }
 
     out
-}
-
-/// Selected backend is not wired to an ONNX session yet.
-pub fn unsupported_backend(kind: PoseBackendKind) -> Result<()> {
-    bail!(
-        "pose backend `{}` is not implemented yet — COCO→BlazePose remapping \
-         is ready in `pose_backend`; use `--backend blazepose` (default) for now. \
-         Tracked in ROADMAP.md.",
-        kind.as_str()
-    )
 }
 
 #[cfg(test)]
