@@ -21,18 +21,22 @@ React + Vite dashboard for open-gait: WebSocket metrics, skeleton overlay, recor
 - [x] Detector ROI rectangle on the canvas (debug alignment)
 - [x] Metric history charts (knee / lean / overstride; frontal set when front/back)
 - [x] FIT compare overlay (cadence Δ on cadence card + end-of-run summary)
+- [x] Lossless message batching (no dropped foot contacts / recording frames)
+- [x] Auto-reconnect with backoff; `?ws=` backend URL override
+- [x] Source / backend / FPS in footer; offline “start the backend” hint
+- [x] Contact-averaged overstride + knee @ IC cards (stable between strikes)
+- [x] Portrait-safe overlay fit; keyboard scrubber (←/→, Space, [ / ])
+- [x] Lazy-loaded PDF export
 
 ## Next
 
-- [ ] Connection / model status panel (synthetic vs live, detector loaded, FPS)
-- [ ] Persist last WS URL + thresholds in `localStorage`
-- [ ] Empty / offline states with clearer “start the Rust backend” copy
+- [ ] Persist thresholds in `localStorage`
 
 ## Later
 
 - [ ] Compare two recorded clips side-by-side
 - [ ] Coach annotations on contact frames (notes pinned to timeline)
 - [ ] PWA / installable dashboard
-- [ ] Accessibility pass (keyboard scrubber, reduced-motion, contrast)
+- [ ] Accessibility pass (reduced-motion, contrast)
 - [ ] i18n of chrome UI
 - [ ] Tauri shell wrapping this UI + the Rust binary as one desktop app

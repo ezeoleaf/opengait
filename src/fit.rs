@@ -16,6 +16,7 @@ use std::path::Path;
 pub struct FitSample {
     /// Seconds from the first record in the file (after offset applied at lookup).
     pub t_secs: f64,
+    /// Steps per minute (both feet), converted from per-stride FIT cadence.
     pub cadence_spm: Option<f32>,
     pub heart_rate_bpm: Option<f32>,
     /// Speed in metres per second when present.
@@ -158,12 +159,27 @@ impl FitSeries {
 
         let mut samples = Vec::new();
         let mut t0: Option<f64> = None;
+        let mut sport: Option<String> = None;
 
         for rec in records {
-            if rec.kind() != MesgNum::Record {
-                continue;
+            match rec.kind() {
+                MesgNum::Record => {}
+                MesgNum::Session | MesgNum::Lap | MesgNum::Sport => {
+                    if sport.is_none() {
+                        sport = rec
+                            .fields()
+                            .iter()
+                            .find_map(|f| match (f.name(), f.value()) {
+                                ("sport", Value::String(s)) => Some(s.clone()),
+                                _ => None,
+                            });
+                    }
+                    continue;
+                }
+                _ => continue,
             }
             let mut cadence = None;
+            let mut fractional = 0.0f32;
             let mut hr = None;
             let mut speed = None;
             let mut t_abs: Option<f64> = None;
@@ -175,20 +191,14 @@ impl FitSeries {
                             t_abs = Some(ts.timestamp() as f64);
                         }
                     }
-                    "cadence" | "fractional_cadence" => {
-                        // Running cadence in FIT is often steps/min already on modern devices;
-                        // some bike files store rev/min — we treat the field as SPM for run files.
-                        if field.name() == "fractional_cadence" {
-                            continue;
-                        }
-                        cadence = value_as_f32(field.value()).or(cadence);
+                    "cadence" => cadence = value_as_f32(field.value()).or(cadence),
+                    "fractional_cadence" => {
+                        fractional = value_as_f32(field.value()).unwrap_or(0.0);
                     }
                     "heart_rate" => hr = value_as_f32(field.value()).or(hr),
-                    "enhanced_speed" | "speed" => {
-                        if speed.is_none() {
-                            speed = value_as_f32(field.value());
-                        }
-                    }
+                    // Prefer enhanced_speed (32-bit) whichever order the fields arrive in.
+                    "enhanced_speed" => speed = value_as_f32(field.value()).or(speed),
+                    "speed" => speed = speed.or(value_as_f32(field.value())),
                     _ => {}
                 }
             }
@@ -202,12 +212,15 @@ impl FitSeries {
                 let base = *t0.get_or_insert(abs);
                 abs - base
             } else {
-                samples.last().map(|s: &FitSample| s.t_secs + 1.0).unwrap_or(0.0)
+                samples
+                    .last()
+                    .map(|s: &FitSample| s.t_secs + 1.0)
+                    .unwrap_or(0.0)
             };
 
             samples.push(FitSample {
                 t_secs,
-                cadence_spm: cadence,
+                cadence_spm: cadence.map(|c| c + fractional),
                 heart_rate_bpm: hr,
                 speed_mps: speed,
             });
@@ -220,11 +233,22 @@ impl FitSeries {
             );
         }
 
+        let raw: Vec<f32> = samples.iter().filter_map(|s| s.cadence_spm).collect();
+        if cadence_is_per_stride(sport.as_deref(), &raw) {
+            // Garmin & co. record running cadence per stride (one foot): double to steps/min.
+            for s in &mut samples {
+                s.cadence_spm = s.cadence_spm.map(|c| c * 2.0);
+            }
+        } else if let Some(sport) = &sport {
+            tracing::warn!("FIT sport is {sport:?}; cadence compared as-is (expected running)");
+        }
+
         tracing::info!(
-            "loaded FIT {} ({} samples, {:.1}s, offset={offset_secs:.1}s)",
+            "loaded FIT {} ({} samples, {:.1}s, sport={}, offset={offset_secs:.1}s)",
             path_ref.display(),
             samples.len(),
             samples.last().map(|s| s.t_secs).unwrap_or(0.0),
+            sport.as_deref().unwrap_or("unknown"),
         );
 
         Ok(Self {
@@ -241,10 +265,11 @@ impl FitSeries {
         }
         let t = t_secs + self.offset_secs;
         // Binary search by t_secs.
-        let idx = match self
-            .samples
-            .binary_search_by(|s| s.t_secs.partial_cmp(&t).unwrap_or(std::cmp::Ordering::Equal))
-        {
+        let idx = match self.samples.binary_search_by(|s| {
+            s.t_secs
+                .partial_cmp(&t)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
             Ok(i) => i,
             Err(0) => 0,
             Err(i) if i >= self.samples.len() => self.samples.len() - 1,
@@ -259,6 +284,25 @@ impl FitSeries {
             }
         };
         Some(&self.samples[idx])
+    }
+}
+
+/// Whether FIT `cadence` counts strides (one foot) rather than steps.
+///
+/// On-foot sports always store strides/min. When the sport is missing, a
+/// median under 120 is only plausible as strides (running is ~140–200 SPM).
+fn cadence_is_per_stride(sport: Option<&str>, raw: &[f32]) -> bool {
+    match sport {
+        Some("running" | "walking" | "hiking" | "training" | "generic") => true,
+        Some(_) => false,
+        None => {
+            let mut moving: Vec<f32> = raw.iter().copied().filter(|&c| c > 20.0).collect();
+            if moving.is_empty() {
+                return false;
+            }
+            moving.sort_by(f32::total_cmp);
+            moving[moving.len() / 2] < 120.0
+        }
     }
 }
 
@@ -351,19 +395,23 @@ mod tests {
     }
 
     #[test]
+    fn running_cadence_is_doubled_to_steps() {
+        assert!(cadence_is_per_stride(Some("running"), &[]));
+        assert!(!cadence_is_per_stride(Some("cycling"), &[85.0]));
+        // No sport message: infer from magnitude.
+        assert!(cadence_is_per_stride(None, &[0.0, 84.0, 86.0, 88.5]));
+        assert!(!cadence_is_per_stride(None, &[168.0, 172.0, 175.0]));
+        assert!(!cadence_is_per_stride(None, &[]));
+    }
+
+    #[test]
     fn loads_fixture_activity_fit() {
+        // FIT SDK sample: a 14-record, 13 s "running" activity with speed but no cadence / HR.
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/Activity.fit");
-        // Fixture may be a short activity without cadence — just ensure parse doesn't panic hard.
-        match FitSeries::load(path, 0.0) {
-            Ok(s) => assert!(!s.samples.is_empty()),
-            Err(e) => {
-                // Accept "no usable samples" for the tiny SDK fixture.
-                let msg = format!("{e:#}");
-                assert!(
-                    msg.contains("no usable record samples"),
-                    "unexpected error: {msg}"
-                );
-            }
-        }
+        let series = FitSeries::load(path, 0.0).unwrap();
+        assert_eq!(series.samples.len(), 14);
+        assert_eq!(series.samples.last().unwrap().t_secs, 13.0);
+        assert!(series.samples.iter().all(|s| s.cadence_spm.is_none()));
+        assert!(series.sample_at(12.0).unwrap().speed_mps.unwrap() > 0.3);
     }
 }

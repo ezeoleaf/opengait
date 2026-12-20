@@ -20,8 +20,8 @@ pub struct Frame {
     #[allow(dead_code)]
     pub data: Vec<u8>,
     pub frame_index: u64,
-    #[allow(dead_code)]
-    pub timestamp: Instant,
+    /// Seconds since the source started (media time for video files).
+    pub timestamp_secs: f64,
 }
 
 impl Frame {
@@ -65,7 +65,6 @@ pub trait FrameSource {
 pub struct SyntheticCamera {
     config: CaptureConfig,
     frame_index: u64,
-    started: Instant,
     period: Duration,
     next_due: Instant,
     view: Arc<Mutex<CameraView>>,
@@ -78,7 +77,6 @@ impl SyntheticCamera {
         Self {
             config,
             frame_index: 0,
-            started: now,
             period,
             next_due: now,
             view,
@@ -102,7 +100,7 @@ impl FrameSource for SyntheticCamera {
             height: self.config.height,
             data,
             frame_index: self.frame_index,
-            timestamp: self.started + Duration::from_secs_f64(t),
+            timestamp_secs: t,
         };
         self.frame_index += 1;
         Ok(Some(frame))
@@ -262,7 +260,7 @@ mod live {
                 height: decoded.height(),
                 data: decoded.into_raw(),
                 frame_index: self.frame_index,
-                timestamp: self.started + self.started.elapsed(),
+                timestamp_secs: self.started.elapsed().as_secs_f64(),
             };
             self.frame_index += 1;
             Ok(Some(frame))

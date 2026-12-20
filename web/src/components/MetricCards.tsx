@@ -2,10 +2,10 @@ import type { ReactNode } from 'react'
 import { Area, AreaChart, ResponsiveContainer, YAxis } from 'recharts'
 import type { CameraView, FitCompare, GaitMetrics } from '../types/gait'
 import { StatusBadge } from './StatusBadge'
+import { pickCrossover, pickValgus } from '../lib/metrics'
 import {
   cadenceStatus,
   crossoverStatus,
-  flexionFromInterior,
   hipDropStatus,
   kneeFlexionStatus,
   kneeValgusStatus,
@@ -52,7 +52,7 @@ function Card({
   )
 }
 
-function fmtDeg(v: number | null | undefined, signed = true): string {
+function fmtSigned(v: number | null | undefined, signed = true): string {
   if (v == null) return '—'
   const s = signed && v > 0 ? '+' : ''
   return `${s}${v.toFixed(1)}`
@@ -101,32 +101,25 @@ export function MetricCards({ metrics, cadenceHistory, view, fit }: MetricCardsP
 }
 
 function SagittalCards({ metrics }: { metrics: GaitMetrics | null }) {
-  const over = metrics?.left_overstride ?? metrics?.right_overstride ?? null
-  const kneeInterior = metrics?.left_foot_strike
-    ? metrics.left_knee_flexion_deg
-    : metrics?.right_foot_strike
-      ? metrics.right_knee_flexion_deg
-      : (metrics?.left_knee_flexion_deg ?? metrics?.right_knee_flexion_deg)
-  const kneeFlex = flexionFromInterior(kneeInterior)
+  const contact = metrics?.contact_stats ?? null
+  const overCm = contact?.overstride_cm ?? null
+  const over = overCm ?? contact?.overstride_px ?? null
+  const ratio = contact?.overstride_ratio ?? null
+  const kneeFlex = contact?.knee_flexion_deg ?? null
   const lean = metrics?.torso_lean_deg ?? null
+  const contactNote = contact ? `avg of last ${contact.contacts} contacts` : null
 
   return (
     <>
       <Card
         label="Overstride"
-        value={
-          over
-            ? over.ahead_cm != null
-              ? `${over.ahead_cm > 0 ? '+' : ''}${over.ahead_cm.toFixed(1)}`
-              : `${(over.ahead_px ?? over.ankle_hip_delta_x) > 0 ? '+' : ''}${(over.ahead_px ?? over.ankle_hip_delta_x).toFixed(1)}`
-            : '—'
-        }
-        unit={over?.ahead_cm != null ? 'cm' : 'px'}
-        status={overstrideStatus(over?.overstride_ratio)}
+        value={over != null ? fmtSigned(over) : '—'}
+        unit={overCm != null ? 'cm' : 'px'}
+        status={overstrideStatus(ratio)}
         detail={
-          over
-            ? `${(over.ahead_px ?? over.ankle_hip_delta_x) >= 0 ? 'ahead' : 'behind'} of COM · ratio ${over.overstride_ratio.toFixed(3)}`
-            : 'Awaiting foot contact'
+          over != null && ratio != null
+            ? `${over >= 0 ? 'ahead of' : 'under / behind'} hip · ratio ${ratio.toFixed(3)} · ${contactNote}`
+            : 'Awaiting foot contacts'
         }
       />
 
@@ -134,8 +127,12 @@ function SagittalCards({ metrics }: { metrics: GaitMetrics | null }) {
         label="Knee Flexion @ IC"
         value={kneeFlex != null ? kneeFlex.toFixed(1) : '—'}
         unit="°"
-        status={kneeFlexionStatus(kneeInterior)}
-        detail="Flexion from straight at initial contact"
+        status={kneeFlexionStatus(kneeFlex)}
+        detail={
+          kneeFlex != null
+            ? `Flexion from straight at touchdown · ${contactNote}`
+            : 'Flexion from straight at initial contact'
+        }
       />
 
       <Card
@@ -160,22 +157,16 @@ function FrontalCards({ metrics }: { metrics: GaitMetrics | null }) {
   const lateral = metrics?.trunk_lateral_lean_deg ?? null
   const valgusL = metrics?.left_knee_valgus_deg ?? null
   const valgusR = metrics?.right_knee_valgus_deg ?? null
-  const valgus =
-    valgusL != null && valgusR != null
-      ? Math.abs(valgusL) > Math.abs(valgusR)
-        ? valgusL
-        : valgusR
-      : (valgusL ?? valgusR)
-  const crossL = metrics?.left_crossover_px ?? null
-  const crossR = metrics?.right_crossover_px ?? null
-  const crossover =
-    crossL != null && crossR != null ? Math.max(crossL, crossR) : (crossL ?? crossR)
+  const valgus = pickValgus(metrics)
+  const crossover = pickCrossover(metrics)
+  const crossL = metrics?.left_crossover_cm ?? metrics?.left_crossover_px ?? null
+  const crossR = metrics?.right_crossover_cm ?? metrics?.right_crossover_px ?? null
 
   return (
     <>
       <Card
         label="Hip Drop"
-        value={fmtDeg(hipDrop)}
+        value={fmtSigned(hipDrop)}
         unit="°"
         status={hipDropStatus(hipDrop)}
         detail={
@@ -189,7 +180,7 @@ function FrontalCards({ metrics }: { metrics: GaitMetrics | null }) {
 
       <Card
         label="Trunk Lateral Lean"
-        value={fmtDeg(lateral)}
+        value={fmtSigned(lateral)}
         unit="°"
         status={lateralLeanStatus(lateral)}
         detail="Frontal lean vs vertical"
@@ -197,24 +188,24 @@ function FrontalCards({ metrics }: { metrics: GaitMetrics | null }) {
 
       <Card
         label="Knee Valgus"
-        value={fmtDeg(valgus)}
+        value={fmtSigned(valgus)}
         unit="°"
         status={kneeValgusStatus(valgus)}
         detail={
           valgusL != null || valgusR != null
-            ? `L ${fmtDeg(valgusL)} · R ${fmtDeg(valgusR)}`
+            ? `L ${fmtSigned(valgusL)} · R ${fmtSigned(valgusR)}`
             : 'Medial knee collapse'
         }
       />
 
       <Card
         label="Crossover"
-        value={crossover != null ? crossover.toFixed(0) : '—'}
-        unit="px"
+        value={crossover ? fmtSigned(crossover.value) : '—'}
+        unit={crossover?.unit ?? 'px'}
         status={crossoverStatus(crossover)}
         detail={
           crossL != null || crossR != null
-            ? `L ${crossL?.toFixed(0) ?? '—'} · R ${crossR?.toFixed(0) ?? '—'} past midline`
+            ? `L ${fmtSigned(crossL)} · R ${fmtSigned(crossR)} vs midline (+ = crossed)`
             : 'Ankle vs mid-pelvis'
         }
       />

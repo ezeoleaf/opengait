@@ -31,6 +31,14 @@ Real-time running gait analysis: camera → BlazePose ONNX → biomechanics → 
 - [x] Frame width/height in WS envelope for dashboard scaling
 - [x] `scripts/fetch-model.sh` for BlazePose / MoveNet / YOLO ONNX
 - [x] Unit tests for core biomechanics helpers
+- [x] Planted-foot contact detection (leg-length normalised) re-timed to touchdown
+- [x] Robust cadence (median stride) + rolling contact stats in every frame
+- [x] MediaPipe-faithful BlazePose ROI (letterbox un-mapping, anchor order, aux alignment points)
+- [x] View-independent valgus / crossover signs; crossover in cm
+- [x] Segment-based cm/px calibration + facing hysteresis
+- [x] Portrait video rotation, exact FPS timing, FIT stride→step cadence
+- [x] Graceful Ctrl+C (FIT summary), fail-fast WS bind
+- [x] CI: fmt, clippy (default + onnx), tests, web lint/build
 - [x] README with architecture overview + quickstart
 
 ## Next

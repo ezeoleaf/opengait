@@ -5,7 +5,10 @@
 
 use crate::biomechanics::PoseFrame;
 
-/// Tunable One Euro parameters (sensible defaults for ~30–60 FPS pose).
+/// Tunable One Euro parameters. Coordinates are pixels, so `beta` is per px/s;
+/// defaults are tuned on 720p running footage at 30–60 FPS. A low `beta`
+/// (e.g. the 0.007 often quoted for normalised coords) lags foot contacts by
+/// tens of milliseconds and inflates knee-flexion-at-contact.
 #[derive(Debug, Clone, Copy)]
 pub struct OneEuroParams {
     /// Minimum cutoff frequency (Hz). Lower = smoother when still.
@@ -20,8 +23,8 @@ impl Default for OneEuroParams {
     fn default() -> Self {
         Self {
             min_cutoff: 1.0,
-            beta: 0.007,
-            d_cutoff: 1.0,
+            beta: 0.1,
+            d_cutoff: 2.0,
         }
     }
 }
@@ -56,7 +59,6 @@ struct OneEuro1D {
     x_filter: LowPass,
     dx_filter: LowPass,
     last_time: Option<f64>,
-    last_raw: Option<f32>,
 }
 
 impl OneEuro1D {
@@ -66,7 +68,6 @@ impl OneEuro1D {
             x_filter: LowPass::new(),
             dx_filter: LowPass::new(),
             last_time: None,
-            last_raw: None,
         }
     }
 
@@ -74,7 +75,6 @@ impl OneEuro1D {
         self.x_filter.reset();
         self.dx_filter.reset();
         self.last_time = None;
-        self.last_raw = None;
     }
 
     fn filter(&mut self, value: f32, t: f64) -> f32 {
@@ -84,17 +84,15 @@ impl OneEuro1D {
         }
         .max(1e-6);
 
-        let dx = match self.last_raw {
+        // Paper form: derivative against the previous *filtered* value.
+        let dx = match self.x_filter.hat {
             Some(prev) => (value - prev) / te,
             None => 0.0,
         };
-        let edx = self
-            .dx_filter
-            .filter(dx, alpha(te, self.params.d_cutoff));
+        let edx = self.dx_filter.filter(dx, alpha(te, self.params.d_cutoff));
         let cutoff = self.params.min_cutoff + self.params.beta * edx.abs();
         let out = self.x_filter.filter(value, alpha(te, cutoff));
         self.last_time = Some(t);
-        self.last_raw = Some(value);
         out
     }
 }

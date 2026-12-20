@@ -21,35 +21,40 @@ export function RecordingScrubber({
   onStop,
   onClear,
 }: RecordingScrubberProps) {
-  const [index, setIndex] = useState(0)
+  const [rawIndex, setIndex] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(0.25)
+  const last = Math.max(0, recorded.length - 1)
+  const index = Math.min(rawIndex, last)
 
-  useEffect(() => {
-    if (!recording && recorded.length) {
-      setIndex(0)
-      setPlaying(false)
-    }
-  }, [recording, recorded.length])
+  const resetPlayback = () => {
+    setIndex(0)
+    setPlaying(false)
+  }
+  const step = (delta: number) => {
+    setPlaying(false)
+    setIndex(Math.max(0, Math.min(last, index + delta)))
+  }
+
+  const togglePlay = () => {
+    // Replay from the start when paused on the last frame.
+    if (!playing && index >= last) setIndex(0)
+    setPlaying(!playing)
+  }
 
   useEffect(() => {
     if (!playing || recorded.length < 2) return
     const baseDt =
-      (recorded[Math.min(index + 1, recorded.length - 1)].metrics.timestamp_secs -
+      (recorded[Math.min(index + 1, last)].metrics.timestamp_secs -
         recorded[index].metrics.timestamp_secs) *
       1000
     const delay = Math.max(16, (baseDt || 16) / speed)
     const id = window.setTimeout(() => {
-      setIndex((i) => {
-        if (i >= recorded.length - 1) {
-          setPlaying(false)
-          return i
-        }
-        return i + 1
-      })
+      if (index >= last) setPlaying(false)
+      else setIndex(index + 1)
     }, delay)
     return () => clearTimeout(id)
-  }, [playing, index, recorded, speed])
+  }, [playing, index, last, recorded, speed])
 
   const current: GaitMetrics | null = recorded[index]?.metrics ?? null
   const frameDataUrl = recorded[index]?.frameDataUrl ?? null
@@ -80,7 +85,10 @@ export function RecordingScrubber({
           {!recording ? (
             <button
               type="button"
-              onClick={onStart}
+              onClick={() => {
+                resetPlayback()
+                onStart()
+              }}
               className="rounded-md bg-risk px-3 py-2 font-mono text-xs font-semibold uppercase tracking-wider text-canvas hover:brightness-110"
             >
               ● Record Run
@@ -88,7 +96,10 @@ export function RecordingScrubber({
           ) : (
             <button
               type="button"
-              onClick={onStop}
+              onClick={() => {
+                resetPlayback()
+                onStop()
+              }}
               className="animate-pulse rounded-md border border-risk bg-risk/20 px-3 py-2 font-mono text-xs font-semibold uppercase tracking-wider text-risk"
             >
               ■ Stop ({recorded.length} frames)
@@ -96,7 +107,10 @@ export function RecordingScrubber({
           )}
           <button
             type="button"
-            onClick={onClear}
+            onClick={() => {
+              resetPlayback()
+              onClear()
+            }}
             disabled={!recorded.length && !recording}
             className="rounded-md border border-line px-3 py-2 font-mono text-xs uppercase tracking-wider text-mute hover:border-mute disabled:opacity-40"
           >
@@ -106,7 +120,25 @@ export function RecordingScrubber({
       </div>
 
       {recorded.length > 0 && !recording ? (
-        <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr]">
+        <div
+          className="grid gap-4 lg:grid-cols-[1.2fr_1fr]"
+          tabIndex={0}
+          aria-label="Recording playback — ← / → step, Space play / pause, [ / ] foot contacts"
+          onKeyDown={(e) => {
+            const keys: Record<string, () => void> = {
+              ArrowLeft: () => step(-1),
+              ArrowRight: () => step(1),
+              ' ': togglePlay,
+              '[': () => jumpContact(-1),
+              ']': () => jumpContact(1),
+            }
+            const action = keys[e.key]
+            if (action && e.target === e.currentTarget) {
+              e.preventDefault()
+              action()
+            }
+          }}
+        >
           <VideoSkeletonPanel metrics={current} frameDataUrl={frameDataUrl} live={false} />
 
           <div className="flex flex-col gap-3">
@@ -114,27 +146,21 @@ export function RecordingScrubber({
               <button
                 type="button"
                 className="rounded border border-line px-2 py-1.5 font-mono text-xs text-ink hover:border-neon"
-                onClick={() => {
-                  setPlaying(false)
-                  setIndex((i) => Math.max(0, i - 1))
-                }}
+                onClick={() => step(-1)}
               >
                 ‹ Step Back
               </button>
               <button
                 type="button"
                 className="rounded border border-line px-2 py-1.5 font-mono text-xs text-ink hover:border-neon"
-                onClick={() => setPlaying((p) => !p)}
+                onClick={togglePlay}
               >
                 {playing ? 'Pause' : 'Play'}
               </button>
               <button
                 type="button"
                 className="rounded border border-line px-2 py-1.5 font-mono text-xs text-ink hover:border-neon"
-                onClick={() => {
-                  setPlaying(false)
-                  setIndex((i) => Math.min(recorded.length - 1, i + 1))
-                }}
+                onClick={() => step(1)}
               >
                 Step Forward ›
               </button>

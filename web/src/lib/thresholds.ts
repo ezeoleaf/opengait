@@ -9,6 +9,7 @@ export function cadenceStatus(spm: number | null | undefined): MetricStatus {
   return 'risk'
 }
 
+/** Signed ratio: foot landing under / behind the hip (≤ 0) is optimal. */
 export function overstrideStatus(ratio: number | null | undefined): MetricStatus {
   if (ratio == null) return 'idle'
   if (ratio < 0.08) return 'optimal'
@@ -16,11 +17,9 @@ export function overstrideStatus(ratio: number | null | undefined): MetricStatus
   return 'risk'
 }
 
-/** Knee flexion at IC: interior Hip-Knee-Ankle angle. Lower = more flexed. */
-export function kneeFlexionStatus(interiorDeg: number | null | undefined): MetricStatus {
-  if (interiorDeg == null) return 'idle'
-  // Convert interior angle ≈180 (straight) to flexion from straight.
-  const flexion = 180 - interiorDeg
+/** Knee flexion from straight at initial contact (0° = fully extended). */
+export function kneeFlexionStatus(flexion: number | null | undefined): MetricStatus {
+  if (flexion == null) return 'idle'
   if (flexion >= 12 && flexion <= 25) return 'optimal'
   if (flexion >= 8 && flexion < 12) return 'caution'
   if (flexion > 25 && flexion <= 35) return 'caution'
@@ -60,16 +59,15 @@ export function kneeValgusStatus(deg: number | null | undefined): MetricStatus {
   return 'risk'
 }
 
-export function crossoverStatus(px: number | null | undefined): MetricStatus {
-  if (px == null) return 'idle'
-  if (px <= 0) return 'optimal'
-  if (px <= 15) return 'caution'
+/** Positive = ankle crossed the pelvic midline. Bands in cm (px fallback assumes ~720p). */
+export function crossoverStatus(
+  crossover: { value: number; unit: 'cm' | 'px' } | null | undefined,
+): MetricStatus {
+  if (crossover == null) return 'idle'
+  const caution = crossover.unit === 'cm' ? 3 : 15
+  if (crossover.value <= 0) return 'optimal'
+  if (crossover.value <= caution) return 'caution'
   return 'risk'
-}
-
-export function flexionFromInterior(interiorDeg: number | null | undefined): number | null {
-  if (interiorDeg == null) return null
-  return Math.max(0, 180 - interiorDeg)
 }
 
 export const STATUS_LABEL: Record<MetricStatus, string> = {

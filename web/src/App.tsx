@@ -1,4 +1,4 @@
-import { useGaitStream } from './hooks/useGaitStream'
+import { resolveWsUrl, useGaitStream } from './hooks/useGaitStream'
 import { VideoSkeletonPanel } from './components/VideoSkeletonPanel'
 import { MetricCards } from './components/MetricCards'
 import { MetricHistoryCharts } from './components/MetricHistoryCharts'
@@ -8,7 +8,7 @@ import { ViewSelector } from './components/ViewSelector'
 import { PreviewToggle } from './components/PreviewToggle'
 
 export default function App() {
-  const stream = useGaitStream({ url: 'ws://127.0.0.1:8080' })
+  const stream = useGaitStream({ url: resolveWsUrl() })
 
   return (
     <div className="mx-auto flex min-h-full max-w-[1440px] flex-col gap-5 px-4 py-5 md:px-6">
@@ -63,6 +63,19 @@ export default function App() {
           previewEnabled={stream.previewEnabled}
           sourceWidth={stream.frameWidth}
           sourceHeight={stream.frameHeight}
+          hint={
+            stream.status === 'open' ? (
+              'Connected — waiting for the first frame…'
+            ) : (
+              <span>
+                Waiting for the open-gait backend at {stream.url}
+                <br />
+                Start it with <code className="text-neon">make demo</code> (or{' '}
+                <code className="text-neon">cargo run --release -- --demo</code>) — this page
+                reconnects automatically.
+              </span>
+            )
+          }
         />
         <MetricCards
           metrics={stream.latest}
@@ -84,7 +97,11 @@ export default function App() {
         </section>
       ) : null}
 
-      <MetricHistoryCharts history={stream.metricHistory} view={stream.view} />
+      <MetricHistoryCharts
+        history={stream.metricHistory}
+        view={stream.view}
+        calibrated={stream.cmPerPx != null}
+      />
 
       <RecordingScrubber
         recording={stream.recording}
@@ -98,7 +115,12 @@ export default function App() {
       <ExportReport recorded={stream.recorded} contactFrames={stream.contactFrames} />
 
       <footer className="border-t border-line pt-3 pb-2 font-mono text-[11px] text-mute">
-        open-gait · ws://127.0.0.1:8080 · view {stream.view} · facing {stream.facing ?? '—'}
+        open-gait · {stream.url}
+        {stream.session
+          ? ` · ${stream.session.source} · ${stream.session.modelLoaded ? stream.session.backend : 'synthetic pose'}`
+          : ''}
+        {stream.processingFps != null ? ` · ${stream.processingFps.toFixed(0)} fps` : ''} · view{' '}
+        {stream.view} · facing {stream.facing ?? '—'}
         {stream.cmPerPx != null ? ` · ${stream.cmPerPx.toFixed(3)} cm/px` : ''}
         {stream.previewEnabled
           ? stream.frameDataUrl

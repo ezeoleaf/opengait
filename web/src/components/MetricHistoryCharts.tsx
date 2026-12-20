@@ -1,10 +1,11 @@
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import type { CameraView, GaitMetrics, MetricHistoryPoint } from '../types/gait'
-import { flexionFromInterior } from '../lib/thresholds'
+import type { CameraView, MetricHistoryPoint } from '../types/gait'
 
 interface MetricHistoryChartsProps {
   history: MetricHistoryPoint[]
   view: CameraView
+  /** Height calibration active → overstride / crossover series are in cm. */
+  calibrated: boolean
 }
 
 function ChartCard({
@@ -71,8 +72,9 @@ function ChartCard({
   )
 }
 
-export function MetricHistoryCharts({ history, view }: MetricHistoryChartsProps) {
+export function MetricHistoryCharts({ history, view, calibrated }: MetricHistoryChartsProps) {
   const frontal = view === 'front' || view === 'back'
+  const lengthUnit = calibrated ? 'cm' : 'px'
 
   return (
     <section className="rounded-lg border border-line bg-panel/50 p-4">
@@ -81,7 +83,7 @@ export function MetricHistoryCharts({ history, view }: MetricHistoryChartsProps)
         <p className="text-sm text-mute">
           {frontal
             ? 'Rolling hip drop, lateral lean, valgus, and crossover over the live stream.'
-            : 'Rolling knee flexion, torso lean, and overstride over the live stream.'}
+            : 'Knee flexion at contact, torso lean, and overstride (contact averages) over the live stream.'}
         </p>
       </div>
       {frontal ? (
@@ -99,14 +101,14 @@ export function MetricHistoryCharts({ history, view }: MetricHistoryChartsProps)
             title="Crossover"
             color="#22d3ee"
             dataKey="crossover"
-            unit="px"
+            unit={lengthUnit}
             data={history}
           />
         </div>
       ) : (
         <div className="grid gap-3 md:grid-cols-3">
           <ChartCard
-            title="Knee flexion"
+            title="Knee flexion @ IC"
             color="#4ade80"
             dataKey="knee"
             unit="°"
@@ -117,44 +119,11 @@ export function MetricHistoryCharts({ history, view }: MetricHistoryChartsProps)
             title="Overstride"
             color="#f87171"
             dataKey="overstride"
-            unit="px"
+            unit={lengthUnit}
             data={history}
           />
         </div>
       )}
     </section>
   )
-}
-
-/** Build a history point from the latest metrics sample. */
-export function metricHistoryFromGait(m: GaitMetrics): MetricHistoryPoint {
-  const kneeInterior = m.left_foot_strike
-    ? m.left_knee_flexion_deg
-    : m.right_foot_strike
-      ? m.right_knee_flexion_deg
-      : (m.left_knee_flexion_deg ?? m.right_knee_flexion_deg)
-  const over = m.left_overstride ?? m.right_overstride
-  const valgusL = m.left_knee_valgus_deg ?? null
-  const valgusR = m.right_knee_valgus_deg ?? null
-  const valgus =
-    valgusL != null && valgusR != null
-      ? Math.abs(valgusL) > Math.abs(valgusR)
-        ? valgusL
-        : valgusR
-      : (valgusL ?? valgusR)
-  const crossL = m.left_crossover_px ?? null
-  const crossR = m.right_crossover_px ?? null
-  const crossover =
-    crossL != null && crossR != null ? Math.max(crossL, crossR) : (crossL ?? crossR)
-
-  return {
-    t: m.timestamp_secs,
-    knee: flexionFromInterior(kneeInterior),
-    lean: m.torso_lean_deg,
-    overstride: over ? (over.ahead_px ?? over.ankle_hip_delta_x) : null,
-    hipDrop: m.hip_drop_deg ?? null,
-    lateralLean: m.trunk_lateral_lean_deg ?? null,
-    valgus,
-    crossover,
-  }
 }

@@ -25,10 +25,6 @@ impl CameraView {
         }
     }
 
-    pub fn is_frontal(self) -> bool {
-        matches!(self, Self::Front | Self::Back)
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Side => "side",

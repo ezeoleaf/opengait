@@ -12,34 +12,23 @@ use crate::pose_backend::PoseBackendKind;
 use crate::view::CameraView;
 use anyhow::{bail, Result};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 /// Trait implemented by all pose backends.
 ///
 /// Not `Send` so backends can hold non-thread-safe session state; the estimator
 /// lives on the same dedicated pipeline thread as the camera.
 pub trait PoseEstimator {
-    fn estimate(&mut self, frame: &Frame, pipeline_start: Instant) -> Result<PoseFrame>;
+    fn estimate(&mut self, frame: &Frame) -> Result<PoseFrame>;
 }
 
 /// Synthetic demo pose that mirrors the stick-figure camera and follows `view`.
 pub struct SyntheticPose {
     view: Arc<Mutex<CameraView>>,
-    fps: f64,
-}
-
-impl SyntheticPose {
-    pub fn new(view: Arc<Mutex<CameraView>>, fps: u32) -> Self {
-        Self {
-            view,
-            fps: fps.max(1) as f64,
-        }
-    }
 }
 
 impl PoseEstimator for SyntheticPose {
-    fn estimate(&mut self, frame: &Frame, _pipeline_start: Instant) -> Result<PoseFrame> {
-        let t = frame.frame_index as f64 / self.fps;
+    fn estimate(&mut self, frame: &Frame) -> Result<PoseFrame> {
+        let t = frame.timestamp_secs;
         let view = *self.view.lock().unwrap();
         let landmarks = demo::landmarks(t, view, frame.width as f32, frame.height as f32);
         Ok(PoseFrame {
@@ -54,92 +43,75 @@ impl PoseEstimator for SyntheticPose {
 }
 
 /// Build a pose estimator for the selected backend.
+///
+/// Without `--model`, BlazePose falls back to the synthetic demo estimator.
 pub fn open_estimator(
     model_path: Option<&str>,
     detector_path: Option<&str>,
     view: Arc<Mutex<CameraView>>,
-    fps: u32,
     backend: PoseBackendKind,
 ) -> Result<Box<dyn PoseEstimator>> {
-    match backend {
-        PoseBackendKind::BlazePose => match model_path {
-            Some(path) => {
-                #[cfg(feature = "onnx")]
-                {
-                    let _ = (view, fps);
-                    return Ok(Box::new(OnnxPose::load(path, detector_path)?));
-                }
-                #[cfg(not(feature = "onnx"))]
-                {
-                    let _ = (path, detector_path, view, fps);
-                    bail!(
-                        "ONNX model requested but the `onnx` feature is not enabled. \
-                         Rebuild with `--features onnx` or omit `--model`."
-                    );
-                }
-            }
-            None => Ok(Box::new(SyntheticPose::new(view, fps))),
-        },
-        PoseBackendKind::MoveNet => {
-            let path = model_path.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--backend movenet requires --model path/to/movenet_lightning.onnx \
-                     (run ./scripts/fetch-model.sh movenet)"
-                )
-            })?;
-            #[cfg(feature = "onnx")]
-            {
-                let _ = (detector_path, view, fps);
-                return Ok(Box::new(crate::pose_coco::MoveNetPose::load(path)?));
-            }
-            #[cfg(not(feature = "onnx"))]
-            {
-                let _ = (path, detector_path, view, fps);
-                bail!(
-                    "MoveNet requires `--features onnx`. Rebuild with that feature enabled."
-                );
-            }
-        }
-        PoseBackendKind::YoloPose => {
-            let path = model_path.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--backend yolo requires --model path/to/yolov8n-pose.onnx \
-                     (run ./scripts/fetch-model.sh yolo)"
-                )
-            })?;
-            #[cfg(feature = "onnx")]
-            {
-                let _ = (detector_path, view, fps);
-                return Ok(Box::new(crate::pose_coco::YoloPose::load(path)?));
-            }
-            #[cfg(not(feature = "onnx"))]
-            {
-                let _ = (path, detector_path, view, fps);
-                bail!(
-                    "YOLO-Pose requires `--features onnx`. Rebuild with that feature enabled."
-                );
-            }
-        }
+    match (model_path, backend) {
+        (Some(path), _) => load_onnx(path, detector_path, backend),
+        (None, PoseBackendKind::BlazePose) => Ok(Box::new(SyntheticPose { view })),
+        (None, other) => bail!(
+            "--backend {0} requires --model (run ./scripts/fetch-model.sh {0})",
+            other.as_str()
+        ),
     }
 }
 
 #[cfg(feature = "onnx")]
+fn load_onnx(
+    path: &str,
+    detector_path: Option<&str>,
+    backend: PoseBackendKind,
+) -> Result<Box<dyn PoseEstimator>> {
+    Ok(match backend {
+        PoseBackendKind::BlazePose => Box::new(OnnxPose::load(path, detector_path)?),
+        PoseBackendKind::MoveNet => Box::new(crate::pose_coco::MoveNetPose::load(path)?),
+        PoseBackendKind::YoloPose => Box::new(crate::pose_coco::YoloPose::load(path)?),
+    })
+}
+
+#[cfg(not(feature = "onnx"))]
+fn load_onnx(
+    path: &str,
+    _detector_path: Option<&str>,
+    backend: PoseBackendKind,
+) -> Result<Box<dyn PoseEstimator>> {
+    bail!(
+        "--model {path} ({}) needs the `onnx` feature. Rebuild with \
+         `--features onnx`, or omit `--model` for the synthetic demo.",
+        backend.as_str()
+    )
+}
+
+#[cfg(feature = "onnx")]
 mod onnx_backend {
+    //! BlazePose two-stage pipeline, following MediaPipe's
+    //! `pose_detection_cpu` / `pose_landmark_by_roi_cpu` graphs.
+
     use super::*;
-    use crate::biomechanics::{Keypoint, Landmark};
+    use crate::biomechanics::Keypoint;
     use ort::session::Session;
     use ort::value::TensorRef;
     use std::path::Path;
 
     const DETECT_SIZE: usize = 224;
+    const DETECT_ANCHORS: usize = 2254;
     const LANDMARK_SIZE: usize = 256;
     const LANDMARK_STRIDE: usize = 5;
     const BODY_LANDMARKS: usize = 33;
+    /// 33 body + 2 auxiliary ROI points (+ 4 unused) in the 195-float tensor.
+    const ALL_LANDMARKS: usize = 39;
     const DETECT_EVERY: u32 = 15;
-    const SCORE_THRESH: f32 = 0.55;
+    const SCORE_THRESH: f32 = 0.5;
     /// Drop tracked ROI after this many failed detector polls.
     const DETECT_MISS_LIMIT: u32 = 3;
     const PRESENCE_THRESH: f32 = 0.55;
+    /// MediaPipe `RectTransformationCalculator` scale for pose ROIs.
+    const ROI_SCALE: f32 = 1.25;
 
     /// Oriented square ROI in original frame pixels (MediaPipe-style).
     #[derive(Clone, Copy, Debug)]
@@ -147,11 +119,26 @@ mod onnx_backend {
         cx: f32,
         cy: f32,
         size: f32,
-        /// Radians; 0 = upright (hip→shoulder along −Y).
+        /// Radians; 0 = upright (body axis along −Y).
         angle: f32,
     }
 
     impl OrientedRoi {
+        /// MediaPipe `AlignmentPointsRectsCalculator`: square centred on `center`
+        /// (hip midpoint) whose radius reaches `scale_pt`, rotated so
+        /// center → scale_pt points up in the crop.
+        fn from_alignment(center: [f32; 2], scale_pt: [f32; 2]) -> Option<Self> {
+            let dx = scale_pt[0] - center[0];
+            let dy = scale_pt[1] - center[1];
+            let dist = dx.hypot(dy);
+            (dist >= 4.0).then(|| Self {
+                cx: center[0],
+                cy: center[1],
+                size: 2.0 * dist * ROI_SCALE,
+                angle: dx.atan2(-dy),
+            })
+        }
+
         fn clamp_to_frame(mut self, fw: f32, fh: f32) -> Self {
             self.size = self.size.clamp(32.0, fw.max(fh) * 1.5);
             self.cx = self.cx.clamp(0.0, fw);
@@ -178,6 +165,37 @@ mod onnx_backend {
             let ly = (my - half) * s;
             let (ca, sa) = (self.angle.cos(), self.angle.sin());
             (self.cx + lx * ca - ly * sa, self.cy + lx * sa + ly * ca)
+        }
+    }
+
+    /// Axis-aligned letterbox used for full-frame model input.
+    #[derive(Clone, Copy, Debug)]
+    struct Letterbox {
+        scale: f32,
+        pad_x: f32,
+        pad_y: f32,
+    }
+
+    impl Letterbox {
+        fn model_to_frame(&self, mx: f32, my: f32) -> (f32, f32) {
+            (
+                (mx - self.pad_x) / self.scale,
+                (my - self.pad_y) / self.scale,
+            )
+        }
+    }
+
+    enum CropMeta {
+        Letterbox(Letterbox),
+        Oriented(OrientedRoi),
+    }
+
+    impl CropMeta {
+        fn model_to_frame(&self, mx: f32, my: f32) -> (f32, f32) {
+            match self {
+                Self::Letterbox(lb) => lb.model_to_frame(mx, my),
+                Self::Oriented(roi) => roi.model_to_frame(mx, my, LANDMARK_SIZE as f32),
+            }
         }
     }
 
@@ -239,7 +257,7 @@ mod onnx_backend {
             let Some(session) = self.detector.as_mut() else {
                 return Ok(None);
             };
-            let (input, _) = preprocess_letterbox_full(frame, DETECT_SIZE)?;
+            let (input, lb) = preprocess_letterbox_full(frame, DETECT_SIZE);
 
             let shape = [1i64, DETECT_SIZE as i64, DETECT_SIZE as i64, 3];
             let outputs = session.run(ort::inputs![
@@ -249,12 +267,11 @@ mod onnx_backend {
             let mut coords: Option<Vec<f32>> = None;
             let mut scores: Option<Vec<f32>> = None;
             for (_name, value) in outputs.iter() {
-                if let Ok((shape, data)) = value.try_extract_tensor::<f32>() {
-                    let shape: Vec<i64> = shape.iter().copied().collect();
-                    if shape.len() == 3 && shape[1] == 2254 && shape[2] == 12 {
+                if let Ok((_shape, data)) = value.try_extract_tensor::<f32>() {
+                    if data.len() == DETECT_ANCHORS * 12 {
                         coords = Some(data.to_vec());
-                    } else if data.len() == 2254 {
-                        scores = Some(data.to_vec());
+                    } else if data.len() == DETECT_ANCHORS {
+                        scores = Some(activate(data));
                     }
                 }
             }
@@ -263,59 +280,36 @@ mod onnx_backend {
                 bail!("detector outputs missing (expected 2254×12 coords + 2254 scores)");
             };
 
-            let fw = frame.width as f32;
-            let fh = frame.height as f32;
-            let scale = DETECT_SIZE as f32;
-
-            let mut best_i = None;
-            let mut best_score = SCORE_THRESH;
-            for (i, &raw) in scores.iter().enumerate().take(self.anchors.len()) {
-                let s = sigmoid_if_logit(raw);
-                if s > best_score {
-                    best_score = s;
-                    best_i = Some(i);
-                }
-            }
-
-            let Some(i) = best_i else {
+            let Some((i, best_score)) = scores
+                .iter()
+                .copied()
+                .enumerate()
+                .take(self.anchors.len())
+                .filter(|&(_, s)| s > SCORE_THRESH)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            else {
                 return Ok(None);
             };
 
-            let base = i * 12;
+            // `reverse_output_order`: box = (cx, cy, w, h), keypoints = (x, y),
+            // offsets in input pixels relative to the anchor centre (fixed size).
+            let ds = DETECT_SIZE as f32;
             let anchor = self.anchors[i];
-            // Box regressor (cy, cx, h, w) relative to anchor — used as size fallback.
-            let box_h = (coords[base + 2].abs() / scale) * fh;
-            let box_w = (coords[base + 3].abs() / scale) * fw;
-
-            let mut kps = [[0.0f32; 2]; 4];
-            for k in 0..4 {
-                let ox = coords[base + 4 + k * 2];
-                let oy = coords[base + 4 + k * 2 + 1];
-                kps[k][0] = (ox / scale + anchor[0]) * fw;
-                kps[k][1] = (oy / scale + anchor[1]) * fh;
-            }
-
-            // Detector alignment points: hip, scale, shoulder (arms come from landmarks).
-            let hip = kps[0];
-            let scale_kp = kps[1];
-            let shoulder = kps[2];
-            let dist = ((hip[0] - scale_kp[0]).hypot(hip[1] - scale_kp[1])).max(1.0);
-            let size_from_kps = (2.0 * dist * 1.35).max(64.0);
-            // Prefer the larger of keypoint-span vs SSD box so arms/legs are less cropped.
-            let size = size_from_kps.max(box_h.max(box_w) * 1.15).max(64.0);
-            let cx = (hip[0] + shoulder[0]) * 0.5;
-            let cy = (hip[1] + shoulder[1]) * 0.5;
-            let dx = shoulder[0] - hip[0];
-            let dy = shoulder[1] - hip[1];
-            let angle = dx.atan2(-dy);
-            let roi = OrientedRoi {
-                cx,
-                cy,
-                size,
-                angle,
+            let keypoint = |k: usize| {
+                let base = i * 12 + 4 + k * 2;
+                let nx = coords[base] / ds + anchor[0];
+                let ny = coords[base + 1] / ds + anchor[1];
+                let (x, y) = lb.model_to_frame(nx * ds, ny * ds);
+                [x, y]
             };
-            tracing::debug!(best_score, size, size_from_kps, box_w, box_h, ?roi, "detector oriented ROI");
-            Ok(Some(roi.clamp_to_frame(fw, fh)))
+            // Keypoint 0 = hip centre, 1 = full-body scale / rotation point.
+            let Some(roi) = OrientedRoi::from_alignment(keypoint(0), keypoint(1)) else {
+                return Ok(None);
+            };
+            tracing::debug!(best_score, ?roi, "detector oriented ROI");
+            Ok(Some(
+                roi.clamp_to_frame(frame.width as f32, frame.height as f32),
+            ))
         }
     }
 
@@ -323,7 +317,9 @@ mod onnx_backend {
         if let Some(p) = explicit {
             return Some(p.to_string());
         }
-        let parent = Path::new(landmark_path).parent().unwrap_or_else(|| Path::new("."));
+        let parent = Path::new(landmark_path)
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
         let candidate = parent.join("pose_detection.onnx");
         if candidate.is_file() {
             Some(candidate.to_string_lossy().into_owned())
@@ -333,7 +329,7 @@ mod onnx_backend {
     }
 
     impl PoseEstimator for OnnxPose {
-        fn estimate(&mut self, frame: &Frame, pipeline_start: Instant) -> Result<PoseFrame> {
+        fn estimate(&mut self, frame: &Frame) -> Result<PoseFrame> {
             let fw = frame.width as f32;
             let fh = frame.height as f32;
 
@@ -343,7 +339,7 @@ mod onnx_backend {
                 if let Some(det) = self.detect_person(frame)? {
                     self.roi = Some(match self.roi {
                         Some(prev) => prev.ema(det, 0.45).clamp_to_frame(fw, fh),
-                        None => det.clamp_to_frame(fw, fh),
+                        None => det,
                     });
                     self.frames_since_detect = 0;
                     self.detect_misses = 0;
@@ -360,8 +356,14 @@ mod onnx_backend {
             }
 
             let (input, meta) = match self.roi {
-                Some(roi) => preprocess_oriented_roi(frame, roi, LANDMARK_SIZE)?,
-                None => preprocess_letterbox_full(frame, LANDMARK_SIZE)?,
+                Some(roi) => (
+                    preprocess_oriented_roi(frame, roi, LANDMARK_SIZE),
+                    CropMeta::Oriented(roi),
+                ),
+                None => {
+                    let (input, lb) = preprocess_letterbox_full(frame, LANDMARK_SIZE);
+                    (input, CropMeta::Letterbox(lb))
+                }
             };
 
             let shape = [1i64, LANDMARK_SIZE as i64, LANDMARK_SIZE as i64, 3];
@@ -369,24 +371,27 @@ mod onnx_backend {
                 self.landmark_input.as_str() => TensorRef::from_array_view((shape, input.as_slice()))?
             ])?;
 
-            let mut landmarks = None;
+            let mut parsed = None;
             let mut pose_presence = 1.0f32;
-            for (name, value) in outputs.iter() {
+            for (_name, value) in outputs.iter() {
                 if let Ok((_shape, data)) = value.try_extract_tensor::<f32>() {
-                    if data.len() == 1 {
-                        pose_presence = sigmoid_if_logit(data[0]);
-                    } else if data.len() >= BODY_LANDMARKS * LANDMARK_STRIDE && landmarks.is_none()
-                    {
-                        landmarks = Some(parse_blazepose_landmarks(data, fw, fh, &meta)?);
+                    match data.len() {
+                        1 => pose_presence = sigmoid_if_logit(data[0]),
+                        // Exact sizes only: the heatmap / segmentation outputs are larger.
+                        n if n == ALL_LANDMARKS * LANDMARK_STRIDE
+                            || n == BODY_LANDMARKS * LANDMARK_STRIDE =>
+                        {
+                            parsed = Some(parse_blazepose_landmarks(data, fw, fh, &meta));
+                        }
+                        _ => {}
                     }
-                    let _ = name;
                 }
             }
 
-            let mut landmarks = landmarks.ok_or_else(|| {
+            let (mut landmarks, aux) = parsed.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no BlazePose landmark tensor (expected ≥{} floats)",
-                    BODY_LANDMARKS * LANDMARK_STRIDE
+                    "no BlazePose landmark tensor (expected {} floats)",
+                    ALL_LANDMARKS * LANDMARK_STRIDE
                 )
             })?;
 
@@ -399,12 +404,13 @@ mod onnx_backend {
             let person_detected =
                 crate::biomechanics::assess_person_quality(&landmarks, pose_presence);
 
-            // Only refine ROI from landmarks when the person looks solid; include arms.
+            // Track the next crop from the model's own alignment points (as MediaPipe does).
             if person_detected {
-                if let Some(tracked) = roi_from_landmarks(&landmarks, fw, fh) {
+                if let Some(tracked) = aux.and_then(|[c, s]| OrientedRoi::from_alignment(c, s)) {
+                    let tracked = tracked.clamp_to_frame(fw, fh);
                     self.roi = Some(match self.roi {
-                        Some(prev) => prev.ema(tracked, 0.28).clamp_to_frame(fw, fh),
-                        None => tracked.clamp_to_frame(fw, fh),
+                        Some(prev) => prev.ema(tracked, 0.5).clamp_to_frame(fw, fh),
+                        None => tracked,
                     });
                 }
             } else if pose_presence < PRESENCE_THRESH {
@@ -414,7 +420,7 @@ mod onnx_backend {
 
             Ok(PoseFrame {
                 frame_index: frame.frame_index,
-                timestamp_secs: frame.timestamp.duration_since(pipeline_start).as_secs_f64(),
+                timestamp_secs: frame.timestamp_secs,
                 landmarks,
                 roi: self.roi.map(|r| crate::biomechanics::DetectorRoi {
                     cx: r.cx,
@@ -428,290 +434,219 @@ mod onnx_backend {
         }
     }
 
+    /// SSD anchors for the 224×224 pose detector (MediaPipe `SsdAnchorsCalculator`,
+    /// fixed size, 2 anchors per layer). Consecutive layers sharing a stride are
+    /// emitted together per grid cell, so the three stride-32 layers yield 6
+    /// anchors per cell rather than three separate grids.
     fn generate_anchors() -> Vec<[f32; 2]> {
-        let mut anchors = Vec::with_capacity(2254);
-        for stride in [8usize, 16, 32, 32, 32] {
-            let grid = DETECT_SIZE / stride;
+        const STRIDES: [usize; 5] = [8, 16, 32, 32, 32];
+        let mut anchors = Vec::with_capacity(DETECT_ANCHORS);
+        let mut layer = 0;
+        while layer < STRIDES.len() {
+            let stride = STRIDES[layer];
+            let same = STRIDES[layer..]
+                .iter()
+                .take_while(|&&s| s == stride)
+                .count();
+            let grid = DETECT_SIZE.div_ceil(stride);
             for r in 0..grid {
                 for c in 0..grid {
-                    let ax = (c as f32 + 0.5) / grid as f32;
-                    let ay = (r as f32 + 0.5) / grid as f32;
-                    anchors.push([ax, ay]);
-                    anchors.push([ax, ay]);
+                    let center = [
+                        (c as f32 + 0.5) / grid as f32,
+                        (r as f32 + 0.5) / grid as f32,
+                    ];
+                    anchors.extend(std::iter::repeat_n(center, 2 * same));
                 }
             }
+            layer += same;
         }
-        debug_assert_eq!(anchors.len(), 2254);
+        debug_assert_eq!(anchors.len(), DETECT_ANCHORS);
         anchors
     }
 
-    enum CropMeta {
-        /// Full-frame letterbox (axis-aligned).
-        Letterbox {
-            scale: f32,
-            pad_x: f32,
-            pad_y: f32,
-            model_size: f32,
-        },
-        /// Oriented ROI affine warp.
-        Oriented { roi: OrientedRoi, model_size: f32 },
-    }
-
-    fn preprocess_oriented_roi(
-        frame: &Frame,
-        roi: OrientedRoi,
-        model_size: usize,
-    ) -> Result<(Vec<f32>, CropMeta)> {
+    /// Bilinear RGB sample → MediaPipe `[-1, 1]` range; `None` outside the frame.
+    fn sample_bilinear(frame: &Frame, sx: f32, sy: f32) -> Option<[f32; 3]> {
         let src_w = frame.width as usize;
         let src_h = frame.height as usize;
+        if sx < 0.0 || sy < 0.0 || sx > (src_w - 1) as f32 || sy > (src_h - 1) as f32 {
+            return None;
+        }
+        let x0 = sx.floor() as usize;
+        let y0 = sy.floor() as usize;
+        let x1 = (x0 + 1).min(src_w - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        let px = |x: usize, y: usize, c: usize| frame.data[(y * src_w + x) * 3 + c] as f32;
+        Some(std::array::from_fn(|c| {
+            let top = px(x0, y0, c) + (px(x1, y0, c) - px(x0, y0, c)) * fx;
+            let bot = px(x0, y1, c) + (px(x1, y1, c) - px(x0, y1, c)) * fx;
+            (top + (bot - top) * fy) / 127.5 - 1.0
+        }))
+    }
+
+    fn preprocess_oriented_roi(frame: &Frame, roi: OrientedRoi, model_size: usize) -> Vec<f32> {
         let ms = model_size as f32;
         let mut canvas = vec![0f32; model_size * model_size * 3];
-
         for v in 0..model_size {
             for u in 0..model_size {
-                let (sx, sy) = roi.frame_to_model_inv_sample(u as f32 + 0.5, v as f32 + 0.5, ms);
-                let out_i = (v * model_size + u) * 3;
-                if sx < 0.0 || sy < 0.0 || sx >= src_w as f32 - 1.0 || sy >= src_h as f32 - 1.0 {
-                    continue;
-                }
-                let x0 = sx.floor() as usize;
-                let y0 = sy.floor() as usize;
-                let x1 = (x0 + 1).min(src_w - 1);
-                let y1 = (y0 + 1).min(src_h - 1);
-                let fx = sx - x0 as f32;
-                let fy = sy - y0 as f32;
-                for c in 0..3 {
-                    let p00 = frame.data[(y0 * src_w + x0) * 3 + c] as f32;
-                    let p10 = frame.data[(y0 * src_w + x1) * 3 + c] as f32;
-                    let p01 = frame.data[(y1 * src_w + x0) * 3 + c] as f32;
-                    let p11 = frame.data[(y1 * src_w + x1) * 3 + c] as f32;
-                    let top = p00 + (p10 - p00) * fx;
-                    let bot = p01 + (p11 - p01) * fx;
-                    canvas[out_i + c] = (top + (bot - top) * fy) / 127.5 - 1.0;
+                let (sx, sy) = roi.model_to_frame(u as f32 + 0.5, v as f32 + 0.5, ms);
+                if let Some(rgb) = sample_bilinear(frame, sx, sy) {
+                    let out_i = (v * model_size + u) * 3;
+                    canvas[out_i..out_i + 3].copy_from_slice(&rgb);
                 }
             }
         }
-
-        Ok((
-            canvas,
-            CropMeta::Oriented {
-                roi,
-                model_size: ms,
-            },
-        ))
+        canvas
     }
 
-    impl OrientedRoi {
-        /// For each output pixel (u,v), where to sample in the source frame.
-        fn frame_to_model_inv_sample(&self, u: f32, v: f32, model_size: f32) -> (f32, f32) {
-            // u,v in model space → frame (same as model_to_frame).
-            self.model_to_frame(u, v, model_size)
-        }
-    }
-
-    fn preprocess_letterbox_full(frame: &Frame, model_size: usize) -> Result<(Vec<f32>, CropMeta)> {
-        let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
-        let scale = (model_size as f32 / src_w as f32).min(model_size as f32 / src_h as f32);
-        let new_w = ((src_w as f32 * scale).round() as usize)
-            .max(1)
-            .min(model_size);
-        let new_h = ((src_h as f32 * scale).round() as usize)
-            .max(1)
-            .min(model_size);
-        let pad_x = (model_size - new_w) / 2;
-        let pad_y = (model_size - new_h) / 2;
+    fn preprocess_letterbox_full(frame: &Frame, model_size: usize) -> (Vec<f32>, Letterbox) {
+        let src_w = frame.width as f32;
+        let src_h = frame.height as f32;
+        let ms = model_size as f32;
+        let scale = (ms / src_w).min(ms / src_h);
+        let new_w = ((src_w * scale).round() as usize).clamp(1, model_size);
+        let new_h = ((src_h * scale).round() as usize).clamp(1, model_size);
+        let lb = Letterbox {
+            scale,
+            pad_x: ((model_size - new_w) / 2) as f32,
+            pad_y: ((model_size - new_h) / 2) as f32,
+        };
 
         let mut canvas = vec![0f32; model_size * model_size * 3];
-        for dy in 0..new_h {
-            let sy = ((dy as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_h - 1) as f32);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(src_h - 1);
-            let fy = sy - y0 as f32;
-            for dx in 0..new_w {
-                let sx = ((dx as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_w - 1) as f32);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(src_w - 1);
-                let fx = sx - x0 as f32;
-                let out_i = ((pad_y + dy) * model_size + (pad_x + dx)) * 3;
-                for c in 0..3 {
-                    let p00 = frame.data[(y0 * src_w + x0) * 3 + c] as f32;
-                    let p10 = frame.data[(y0 * src_w + x1) * 3 + c] as f32;
-                    let p01 = frame.data[(y1 * src_w + x0) * 3 + c] as f32;
-                    let p11 = frame.data[(y1 * src_w + x1) * 3 + c] as f32;
-                    let top = p00 + (p10 - p00) * fx;
-                    let bot = p01 + (p11 - p01) * fx;
-                    let v = top + (bot - top) * fy;
-                    canvas[out_i + c] = v / 127.5 - 1.0;
+        for v in 0..model_size {
+            for u in 0..model_size {
+                let (sx, sy) = lb.model_to_frame(u as f32 + 0.5, v as f32 + 0.5);
+                if let Some(rgb) = sample_bilinear(frame, sx - 0.5, sy - 0.5) {
+                    let out_i = (v * model_size + u) * 3;
+                    canvas[out_i..out_i + 3].copy_from_slice(&rgb);
                 }
             }
         }
-
-        Ok((
-            canvas,
-            CropMeta::Letterbox {
-                scale,
-                pad_x: pad_x as f32,
-                pad_y: pad_y as f32,
-                model_size: model_size as f32,
-            },
-        ))
+        (canvas, lb)
     }
 
+    /// Returns the 33 body landmarks plus the two auxiliary alignment points
+    /// (hip centre, scale point) when the tensor carries them.
     fn parse_blazepose_landmarks(
         data: &[f32],
         frame_w: f32,
         frame_h: f32,
         meta: &CropMeta,
-    ) -> Result<Vec<Keypoint>> {
-        if data.len() < BODY_LANDMARKS * LANDMARK_STRIDE {
-            bail!(
-                "expected at least {} pose floats, got {}",
-                BODY_LANDMARKS * LANDMARK_STRIDE,
-                data.len()
-            );
-        }
+    ) -> (Vec<Keypoint>, Option<[[f32; 2]; 2]>) {
+        let model_size = LANDMARK_SIZE as f32;
+        let n = (data.len() / LANDMARK_STRIDE).min(ALL_LANDMARKS);
+        let field = |i: usize, f: usize| data[i * LANDMARK_STRIDE + f];
 
-        let model_size = match meta {
-            CropMeta::Letterbox { model_size, .. } | CropMeta::Oriented { model_size, .. } => {
-                *model_size
+        // Coordinates are 256-px crop space in the MediaPipe models; accept normalised too.
+        let coords_are_pixels = [0usize, 11, 12, 23, 24]
+            .iter()
+            .any(|&i| field(i, 0).abs() > 1.5 || field(i, 1).abs() > 1.5);
+        let to_frame = |i: usize| {
+            let (mut mx, mut my) = (field(i, 0), field(i, 1));
+            if !coords_are_pixels {
+                mx *= model_size;
+                my *= model_size;
             }
+            meta.model_to_frame(mx, my)
         };
 
-        let sample = [0usize, 11, 12, 23, 24];
-        let mut max_abs = 0.0f32;
-        for &i in &sample {
-            let base = i * LANDMARK_STRIDE;
-            max_abs = max_abs.max(data[base].abs()).max(data[base + 1].abs());
-        }
-        let coords_are_pixels = max_abs > 1.5;
+        let visibility = activate(&(0..BODY_LANDMARKS).map(|i| field(i, 3)).collect::<Vec<_>>());
+        let presence = activate(&(0..BODY_LANDMARKS).map(|i| field(i, 4)).collect::<Vec<_>>());
 
-        let mut landmarks = Vec::with_capacity(BODY_LANDMARKS);
-        for i in 0..BODY_LANDMARKS {
-            let base = i * LANDMARK_STRIDE;
-            let nx = data[base];
-            let ny = data[base + 1];
-            let visibility = sigmoid_if_logit(data.get(base + 3).copied().unwrap_or(1.0));
-            let presence = sigmoid_if_logit(data.get(base + 4).copied().unwrap_or(visibility));
-            let conf = visibility.min(presence).clamp(0.0, 1.0);
+        let landmarks = (0..BODY_LANDMARKS)
+            .map(|i| {
+                let (x, y) = to_frame(i);
+                Keypoint::new(
+                    x.clamp(-frame_w * 0.05, frame_w * 1.05),
+                    y.clamp(-frame_h * 0.05, frame_h * 1.05),
+                    visibility[i].min(presence[i]).clamp(0.0, 1.0),
+                )
+            })
+            .collect();
 
-            let model_x = if coords_are_pixels {
-                nx
-            } else {
-                nx * model_size
-            };
-            let model_y = if coords_are_pixels {
-                ny
-            } else {
-                ny * model_size
-            };
-
-            let (x, y) = match meta {
-                CropMeta::Letterbox {
-                    scale,
-                    pad_x,
-                    pad_y,
-                    ..
-                } => {
-                    let x = (model_x - pad_x) / scale;
-                    let y = (model_y - pad_y) / scale;
-                    (x, y)
-                }
-                CropMeta::Oriented { roi, model_size } => {
-                    roi.model_to_frame(model_x, model_y, *model_size)
-                }
-            };
-
-            landmarks.push(Keypoint::new(
-                x.clamp(-frame_w * 0.05, frame_w * 1.05),
-                y.clamp(-frame_h * 0.05, frame_h * 1.05),
-                conf,
-            ));
-        }
-        Ok(landmarks)
+        let aux = (n > BODY_LANDMARKS + 1).then(|| {
+            let (cx, cy) = to_frame(BODY_LANDMARKS);
+            let (sx, sy) = to_frame(BODY_LANDMARKS + 1);
+            [[cx, cy], [sx, sy]]
+        });
+        (landmarks, aux)
     }
 
-    fn roi_from_landmarks(landmarks: &[Keypoint], fw: f32, fh: f32) -> Option<OrientedRoi> {
-        // Prefer torso + limbs (incl. elbows/wrists) so arm swing stays inside the crop.
-        const TRACK_IDS: &[usize] = &[
-            Landmark::Nose as usize,
-            Landmark::LeftShoulder as usize,
-            Landmark::RightShoulder as usize,
-            Landmark::LeftElbow as usize,
-            Landmark::RightElbow as usize,
-            Landmark::LeftWrist as usize,
-            Landmark::RightWrist as usize,
-            Landmark::LeftHip as usize,
-            Landmark::RightHip as usize,
-            Landmark::LeftKnee as usize,
-            Landmark::RightKnee as usize,
-            Landmark::LeftAnkle as usize,
-            Landmark::RightAnkle as usize,
-            Landmark::LeftHeel as usize,
-            Landmark::RightHeel as usize,
-            Landmark::LeftFootIndex as usize,
-            Landmark::RightFootIndex as usize,
-        ];
-
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        let mut n = 0;
-        for &idx in TRACK_IDS {
-            let Some(kp) = landmarks.get(idx) else {
-                continue;
-            };
-            if kp.confidence < 0.4 {
-                continue;
-            }
-            min_x = min_x.min(kp.x);
-            min_y = min_y.min(kp.y);
-            max_x = max_x.max(kp.x);
-            max_y = max_y.max(kp.y);
-            n += 1;
+    /// Apply a sigmoid to a whole score tensor unless it already holds
+    /// probabilities. Deciding per tensor (not per value) keeps the mapping
+    /// monotonic: a logit of 0.9 must not outrank a logit of 1.1.
+    fn activate(values: &[f32]) -> Vec<f32> {
+        if values.iter().all(|v| (0.0..=1.0).contains(v)) {
+            values.to_vec()
+        } else {
+            values.iter().map(|&v| sigmoid(v)).collect()
         }
-        if n < 6 {
-            return None;
-        }
-        let bw = (max_x - min_x).max(1.0);
-        let bh = (max_y - min_y).max(1.0);
-        // Extra margin so wrists/ankles near the edge stay inside the landmark crop.
-        let side = bw.max(bh) * 1.55;
-        let cx = (min_x + max_x) * 0.5;
-        let cy = (min_y + max_y) * 0.5;
+    }
 
-        let l_hip = landmarks.get(23).filter(|k| k.confidence >= 0.4);
-        let r_hip = landmarks.get(24).filter(|k| k.confidence >= 0.4);
-        let l_sh = landmarks.get(11).filter(|k| k.confidence >= 0.4);
-        let r_sh = landmarks.get(12).filter(|k| k.confidence >= 0.4);
-        let angle = match (l_hip, r_hip, l_sh, r_sh) {
-            (Some(lh), Some(rh), Some(ls), Some(rs)) => {
-                let hx = (lh.x + rh.x) * 0.5;
-                let hy = (lh.y + rh.y) * 0.5;
-                let sx = (ls.x + rs.x) * 0.5;
-                let sy = (ls.y + rs.y) * 0.5;
-                (sx - hx).atan2(-(sy - hy))
-            }
-            _ => 0.0,
-        };
-
-        Some(
-            OrientedRoi {
-                cx,
-                cy,
-                size: side,
-                angle,
-            }
-            .clamp_to_frame(fw, fh),
-        )
+    fn sigmoid(v: f32) -> f32 {
+        1.0 / (1.0 + (-v.clamp(-100.0, 100.0)).exp())
     }
 
     fn sigmoid_if_logit(v: f32) -> f32 {
         if (0.0..=1.0).contains(&v) {
             v
         } else {
-            1.0 / (1.0 + (-v.clamp(-100.0, 100.0)).exp())
+            sigmoid(v)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn anchors_group_same_stride_layers_per_cell() {
+            let a = generate_anchors();
+            assert_eq!(a.len(), DETECT_ANCHORS);
+            // 28×28×2 + 14×14×2 = 1960; then 6 anchors per 7×7 cell.
+            let first_32 = &a[1960..1966];
+            assert!(first_32.iter().all(|c| *c == [0.5 / 7.0, 0.5 / 7.0]));
+            assert_eq!(a[1966], [1.5 / 7.0, 0.5 / 7.0]);
+            assert_eq!(a[DETECT_ANCHORS - 1], [6.5 / 7.0, 6.5 / 7.0]);
+        }
+
+        #[test]
+        fn letterbox_round_trips_frame_coords() {
+            let frame = Frame {
+                width: 1280,
+                height: 720,
+                data: vec![0; 1280 * 720 * 3],
+                frame_index: 0,
+                timestamp_secs: 0.0,
+            };
+            let (_, lb) = preprocess_letterbox_full(&frame, DETECT_SIZE);
+            // Landscape → vertical padding; the top-left of the image is not model (0, 0).
+            assert!(lb.pad_y > 40.0 && lb.pad_x == 0.0);
+            let (x, y) = lb.model_to_frame(DETECT_SIZE as f32 * 0.25, DETECT_SIZE as f32 * 0.25);
+            assert!((x - 320.0).abs() < 1.0, "x={x}");
+            assert!((y - 40.0).abs() < 3.0, "y={y}");
+        }
+
+        #[test]
+        fn alignment_roi_matches_mediapipe() {
+            // Upright: scale point straight above the hip centre.
+            let roi = OrientedRoi::from_alignment([400.0, 500.0], [400.0, 300.0]).unwrap();
+            assert_eq!((roi.cx, roi.cy), (400.0, 500.0));
+            assert!((roi.size - 500.0).abs() < 1e-3);
+            assert!(roi.angle.abs() < 1e-6);
+            // Crop "up" maps back toward the scale point.
+            let (_, top_y) = roi.model_to_frame(128.0, 0.0, 256.0);
+            assert!(top_y < roi.cy);
+        }
+
+        #[test]
+        fn activation_is_monotonic_across_logits() {
+            let p = activate(&[0.9, 1.1, -2.0, 6.0]);
+            assert!(p[0] < p[1], "{p:?}");
+            assert!(p.iter().all(|v| (0.0..=1.0).contains(v)));
+            // Already-probability tensors pass through.
+            assert_eq!(activate(&[0.2, 0.9]), vec![0.2, 0.9]);
         }
     }
 }

@@ -149,7 +149,9 @@ cargo run --release --features camera,onnx -- \
   --detector models/pose_detection.onnx
 ```
 
-Each `gait_metrics` frame may include a `fit` object (`cadence_spm`, `heart_rate_bpm`, `speed_mps`, `cadence_delta_spm`). When the video ends (or the process exits), a `fit_summary` message reports mean absolute cadence error.
+Each `gait_metrics` frame may include a `fit` object (`cadence_spm`, `heart_rate_bpm`, `speed_mps`, `cadence_delta_spm`). Running cadence in FIT files is stored per stride (one foot), so open-gait doubles it to steps/min (and adds `fractional_cadence`) before comparing. When the video ends or you press Ctrl+C, a `fit_summary` message reports mean absolute cadence error.
+
+Portrait phone clips are handled: rotation metadata is read with ffprobe so frames decode at the displayed orientation. Pass `--height-cm` for centimetre outputs; only the synthetic demo assumes a stature (175 cm).
 
 Useful flags:
 
@@ -166,10 +168,10 @@ Useful flags:
 | `--backend blazepose\|movenet\|yolo` | Pose family (MoveNet/YOLO remap COCO-17 → BlazePose-33) |
 | `--model` / `--detector` | Landmark ONNX (+ BlazePose detector; unused for movenet/yolo) |
 | `--no-filter` | Disable One Euro landmark smoothing |
-| `--filter-min-cutoff` / `--filter-beta` | Tune One Euro filter |
+| `--filter-min-cutoff` / `--filter-beta` | Tune One Euro filter (pixel units; default β = 0.1 keeps contact timing within ~1 frame) |
 | `--view side\|front\|back` | Initial camera viewpoint (override from web UI) |
 | `--facing left\|right\|auto` | Side-view run direction |
-| `--height-cm` | Enables overstride in centimetres |
+| `--height-cm` | Enables overstride / crossover in centimetres (scale from thigh + shank length) |
 | `--preview-fps` | JPEG preview rate over WS (`0` = off) |
 | `--no-ws` | Stdout only |
 
@@ -181,7 +183,14 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173 — it connects to the local WebSocket automatically.
+Open http://localhost:5173 — it connects to the local WebSocket automatically and reconnects if the backend restarts. Point it at another backend with `?ws=ws://host:port`.
+
+### How the metrics are measured
+
+- **Foot contact**: end of the late-swing ankle descent, with speeds normalised by leg length (resolution-independent). The contact is re-timed to the touchdown frame, so knee flexion and overstride are measured at initial contact, not a few frames into stance.
+- **Cadence**: median same-foot stride interval, so an occluded far leg or an occasional missed strike doesn't skew it.
+- **Overstride / knee @ IC**: per contact, plus rolling averages over the last 8 contacts (`contact_stats`). Overstride ratio is signed: ≤ 0 means the foot lands under or behind the hip.
+- **Valgus / crossover**: the medial direction comes from the pelvis in the image, so front view, back view, and mirrored webcams all report the same sign.
 
 ## Layout
 

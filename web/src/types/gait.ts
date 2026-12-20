@@ -8,13 +8,27 @@ export interface Keypoint {
   confidence: number
 }
 
+/** Foot placement measured at the touchdown frame of a contact. */
 export interface OverstrideSample {
   ankle_hip_delta_x: number
   /** Ahead of COM in running direction (px). */
   ahead_px?: number
   /** Ahead of COM in cm when height calibrated. */
   ahead_cm?: number | null
+  /** ahead_px / leg span; positive = foot lands ahead of the hip. */
   overstride_ratio: number
+  /** Knee flexion from straight at touchdown (0° = fully extended). */
+  knee_flexion_deg?: number | null
+}
+
+/** Rolling averages over recent initial contacts (side view). */
+export interface ContactStats {
+  contacts: number
+  knee_flexion_deg: number | null
+  overstride_px: number | null
+  overstride_cm: number | null
+  overstride_ratio: number | null
+  last_contact_secs: number
 }
 
 /** Oriented detector / tracking ROI (square in image space). */
@@ -41,12 +55,15 @@ export interface GaitMetrics {
   right_knee_valgus_deg?: number | null
   left_crossover_px?: number | null
   right_crossover_px?: number | null
+  left_crossover_cm?: number | null
+  right_crossover_cm?: number | null
   /** False when detector / landmark quality gate rejects the frame. */
   person_detected?: boolean
   pose_presence?: number
   cadence_spm: number | null
   left_foot_strike: boolean
   right_foot_strike: boolean
+  contact_stats?: ContactStats | null
   landmarks: Keypoint[]
   roi?: DetectorRoi | null
 }
@@ -80,6 +97,16 @@ export interface FitSummary {
   compared_frames: number
 }
 
+export type SourceKind = 'demo' | 'live' | 'video'
+
+/** Backend session details sent on connect and whenever a knob changes. */
+export interface SessionInfo {
+  source: SourceKind
+  backend: string
+  /** False when landmarks come from the scripted demo figure. */
+  modelLoaded: boolean
+}
+
 export interface MetricsMessage {
   type: 'gait_metrics' | 'session' | 'fit_summary'
   metrics?: GaitMetrics
@@ -88,7 +115,11 @@ export interface MetricsMessage {
   view?: CameraView
   facing?: 'left' | 'right' | 'auto'
   preview?: boolean
+  source?: SourceKind
+  backend?: string
+  model_loaded?: boolean
   cm_per_px?: number | null
+  processing_fps?: number
   fit?: FitCompare | null
   summary?: FitSummary
   /** Base64 JPEG (no data-URL prefix). */

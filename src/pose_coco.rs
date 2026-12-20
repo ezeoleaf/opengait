@@ -7,7 +7,6 @@ use crate::biomechanics::Keypoint;
 use crate::camera::Frame;
 use crate::pose_backend::coco17_to_blazepose33;
 use anyhow::{bail, Result};
-use std::time::Instant;
 
 #[cfg(feature = "onnx")]
 use crate::biomechanics::PoseFrame;
@@ -40,9 +39,18 @@ impl Letterbox {
 
 /// Parse MoveNet output `[1,1,17,3]` (or flat 51) as `[y, x, score]` in 0–1
 /// relative to the letterboxed model canvas.
-pub fn parse_movenet_output(data: &[f32], lb: Letterbox, frame_w: f32, frame_h: f32) -> Result<Vec<Keypoint>> {
+pub fn parse_movenet_output(
+    data: &[f32],
+    lb: Letterbox,
+    frame_w: f32,
+    frame_h: f32,
+) -> Result<Vec<Keypoint>> {
     if data.len() < COCO_KPTS * 3 {
-        bail!("MoveNet output too short: got {} floats, need ≥{}", data.len(), COCO_KPTS * 3);
+        bail!(
+            "MoveNet output too short: got {} floats, need ≥{}",
+            data.len(),
+            COCO_KPTS * 3
+        );
     }
     let mut coco = Vec::with_capacity(COCO_KPTS);
     for i in 0..COCO_KPTS {
@@ -53,7 +61,11 @@ pub fn parse_movenet_output(data: &[f32], lb: Letterbox, frame_w: f32, frame_h: 
         let mx = x_n * lb.model_w;
         let my = y_n * lb.model_h;
         let (x, y) = lb.model_xy_to_frame(mx, my);
-        let conf = if score >= MOVENET_SCORE_THRESH { score } else { 0.0 };
+        let conf = if score >= MOVENET_SCORE_THRESH {
+            score
+        } else {
+            0.0
+        };
         coco.push(Keypoint::new(
             x.clamp(-frame_w * 0.05, frame_w * 1.05),
             y.clamp(-frame_h * 0.05, frame_h * 1.05),
@@ -75,7 +87,10 @@ pub fn parse_yolo_pose_output(
     frame_h: f32,
 ) -> Result<(Vec<Keypoint>, f32)> {
     if channels < 5 + COCO_KPTS * 3 {
-        bail!("YOLO-Pose channels={channels}, expected ≥{}", 5 + COCO_KPTS * 3);
+        bail!(
+            "YOLO-Pose channels={channels}, expected ≥{}",
+            5 + COCO_KPTS * 3
+        );
     }
     if data.len() < channels * anchors {
         bail!(
@@ -127,8 +142,12 @@ pub fn letterbox_rgb(
     let src_w = frame.width as usize;
     let src_h = frame.height as usize;
     let scale = (model_w as f32 / src_w as f32).min(model_h as f32 / src_h as f32);
-    let new_w = ((src_w as f32 * scale).round() as usize).max(1).min(model_w);
-    let new_h = ((src_h as f32 * scale).round() as usize).max(1).min(model_h);
+    let new_w = ((src_w as f32 * scale).round() as usize)
+        .max(1)
+        .min(model_w);
+    let new_h = ((src_h as f32 * scale).round() as usize)
+        .max(1)
+        .min(model_h);
     let pad_x = (model_w - new_w) / 2;
     let pad_y = (model_h - new_h) / 2;
 
@@ -187,17 +206,12 @@ fn pose_presence_from_coco(coco: &[Keypoint]) -> f32 {
 }
 
 #[cfg(feature = "onnx")]
-fn finish_pose_frame(
-    frame: &Frame,
-    pipeline_start: Instant,
-    coco: Vec<Keypoint>,
-    pose_presence: f32,
-) -> PoseFrame {
+fn finish_pose_frame(frame: &Frame, coco: Vec<Keypoint>, pose_presence: f32) -> PoseFrame {
     let landmarks = coco17_to_blazepose33(&coco);
     let person_detected = crate::biomechanics::assess_person_quality(&landmarks, pose_presence);
     PoseFrame {
         frame_index: frame.frame_index,
-        timestamp_secs: frame.timestamp.duration_since(pipeline_start).as_secs_f64(),
+        timestamp_secs: frame.timestamp_secs,
         landmarks,
         roi: None,
         pose_presence,
@@ -240,7 +254,7 @@ mod onnx_impl {
     }
 
     impl PoseEstimator for MoveNetPose {
-        fn estimate(&mut self, frame: &Frame, pipeline_start: Instant) -> Result<PoseFrame> {
+        fn estimate(&mut self, frame: &Frame) -> Result<PoseFrame> {
             let (rgb, lb) = letterbox_rgb(frame, self.model_w, self.model_h, 0);
             let input: Vec<i32> = rgb.iter().map(|&v| v as i32).collect();
             let shape = [1i64, self.model_h as i64, self.model_w as i64, 3];
@@ -264,7 +278,7 @@ mod onnx_impl {
             }
             let coco = coco.context("MoveNet: no [1,1,17,3] float output")?;
             let presence = pose_presence_from_coco(&coco);
-            Ok(finish_pose_frame(frame, pipeline_start, coco, presence))
+            Ok(finish_pose_frame(frame, coco, presence))
         }
     }
 
@@ -297,7 +311,7 @@ mod onnx_impl {
     }
 
     impl PoseEstimator for YoloPose {
-        fn estimate(&mut self, frame: &Frame, pipeline_start: Instant) -> Result<PoseFrame> {
+        fn estimate(&mut self, frame: &Frame) -> Result<PoseFrame> {
             let (rgb, lb) = letterbox_rgb(frame, self.model_w, self.model_h, 114);
             // NCHW float in 0..1
             let mut input = vec![0f32; 3 * self.model_w * self.model_h];
@@ -335,7 +349,7 @@ mod onnx_impl {
             }
             let (coco, score) = best.context("YOLO-Pose: no [1,56,N] float output")?;
             let presence = pose_presence_from_coco(&coco).max(score);
-            Ok(finish_pose_frame(frame, pipeline_start, coco, presence))
+            Ok(finish_pose_frame(frame, coco, presence))
         }
     }
 
@@ -403,7 +417,8 @@ mod tests {
             model_w: 640.0,
             model_h: 640.0,
         };
-        let (coco, score) = parse_yolo_pose_output(&data, channels, anchors, lb, 640.0, 640.0).unwrap();
+        let (coco, score) =
+            parse_yolo_pose_output(&data, channels, anchors, lb, 640.0, 640.0).unwrap();
         assert!((score - 0.8).abs() < 1e-5);
         assert!((coco[0].x - 100.0).abs() < 1e-3);
         assert!((coco[0].y - 50.0).abs() < 1e-3);
@@ -416,7 +431,7 @@ mod tests {
             height: 100,
             data: vec![128u8; 200 * 100 * 3],
             frame_index: 0,
-            timestamp: Instant::now(),
+            timestamp_secs: 0.0,
         };
         let (_rgb, lb) = letterbox_rgb(&frame, 192, 192, 0);
         assert!((lb.scale - 192.0 / 200.0).abs() < 1e-4);

@@ -8,33 +8,58 @@ import type {
   MetricHistoryPoint,
   MetricsMessage,
   RecordedFrame,
+  SessionInfo,
 } from '../types/gait'
-import { metricHistoryFromGait } from '../components/MetricHistoryCharts'
+import { metricHistoryFromGait, toDataUrl } from '../lib/metrics'
 
 const DEFAULT_URL = 'ws://127.0.0.1:8080'
 const MAX_HISTORY = 300
 const MAX_RECORD_SECS = 30
 const PREVIEW_STORAGE_KEY = 'open-gait.preview'
+const RECONNECT_MIN_MS = 1000
+const RECONNECT_MAX_MS = 8000
+/** Flush cadence while the tab is hidden (requestAnimationFrame is paused). */
+const HIDDEN_FLUSH_MS = 250
 
 function readStoredPreview(): boolean {
   try {
     const v = localStorage.getItem(PREVIEW_STORAGE_KEY)
     if (v === '0' || v === 'false') return false
-    if (v === '1' || v === 'true') return true
   } catch {
     // ignore
   }
   return true
 }
 
+/** `?ws=ws://host:port` overrides the backend URL (e.g. a second machine). */
+export function resolveWsUrl(fallback = DEFAULT_URL): string {
+  const requested = new URLSearchParams(window.location.search).get('ws')
+  if (!requested) return fallback
+  try {
+    const parsed = new URL(requested)
+    if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') return parsed.toString()
+  } catch {
+    // fall through
+  }
+  console.warn(`Ignoring invalid ?ws=${requested}; using ${fallback}`)
+  return fallback
+}
+
+function capped<T>(prev: T[], add: T[], limit: number): T[] {
+  if (!add.length) return prev
+  const next = prev.concat(add)
+  return next.length > limit ? next.slice(next.length - limit) : next
+}
+
 export interface GaitStreamOptions {
   url?: string
-  /** When true, keep a rolling buffer for sparkline / report charts. */
+  /** Rolling buffer length for sparkline / trend charts. */
   historyLimit?: number
   autoConnect?: boolean
 }
 
 export interface GaitStreamState {
+  url: string
   status: ConnectionStatus
   latest: GaitMetrics | null
   frameDataUrl: string | null
@@ -45,9 +70,10 @@ export interface GaitStreamState {
   previewEnabled: boolean
   facing: 'left' | 'right' | 'auto' | null
   cmPerPx: number | null
+  processingFps: number | null
+  session: SessionInfo | null
   fit: FitCompare | null
   fitSummary: FitSummary | null
-  history: GaitMetrics[]
   cadenceHistory: Array<{ t: number; spm: number }>
   metricHistory: MetricHistoryPoint[]
   recording: boolean
@@ -68,18 +94,19 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
   const historyLimit = options.historyLimit ?? MAX_HISTORY
   const autoConnect = options.autoConnect ?? true
 
-  const [status, setStatus] = useState<ConnectionStatus>('closed')
+  const [status, setStatus] = useState<ConnectionStatus>(autoConnect ? 'connecting' : 'closed')
   const [latest, setLatest] = useState<GaitMetrics | null>(null)
   const [frameDataUrl, setFrameDataUrl] = useState<string | null>(null)
   const [frameWidth, setFrameWidth] = useState(1280)
   const [frameHeight, setFrameHeight] = useState(720)
   const [view, setViewState] = useState<CameraView>('side')
-  const [previewEnabled, setPreviewState] = useState<boolean>(() => readStoredPreview())
+  const [previewEnabled, setPreviewState] = useState<boolean>(readStoredPreview)
   const [facing, setFacing] = useState<'left' | 'right' | 'auto' | null>(null)
   const [cmPerPx, setCmPerPx] = useState<number | null>(null)
+  const [processingFps, setProcessingFps] = useState<number | null>(null)
+  const [session, setSession] = useState<SessionInfo | null>(null)
   const [fit, setFit] = useState<FitCompare | null>(null)
   const [fitSummary, setFitSummary] = useState<FitSummary | null>(null)
-  const [history, setHistory] = useState<GaitMetrics[]>([])
   const [cadenceHistory, setCadenceHistory] = useState<Array<{ t: number; spm: number }>>([])
   const [metricHistory, setMetricHistory] = useState<MetricHistoryPoint[]>([])
   const [recording, setRecording] = useState(false)
@@ -88,172 +115,205 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
   const [error, setError] = useState<string | null>(null)
 
   const wsRef = useRef<WebSocket | null>(null)
+  /** True after an explicit disconnect / unmount — suppresses auto-reconnect. */
+  const closedByUserRef = useRef(!autoConnect)
+  const reconnectTimer = useRef<number | null>(null)
+  const backoffRef = useRef(RECONNECT_MIN_MS)
   const previewRef = useRef(previewEnabled)
   const recordingRef = useRef(false)
   const recordStartRef = useRef<number | null>(null)
-  const rafPending = useRef(false)
-  const pendingMsg = useRef<MetricsMessage | null>(null)
+  const recordedRef = useRef<RecordedFrame[]>([])
+  const lastImageRef = useRef<string | undefined>(undefined)
+  const queueRef = useRef<MetricsMessage[]>([])
+  const flushScheduled = useRef(false)
+  /** Latest `openSocket`, so the reconnect timer can call it without self-reference. */
+  const reopenRef = useRef<() => void>(() => {})
 
-  previewRef.current = previewEnabled
+  const applySession = useCallback((msg: MetricsMessage) => {
+    if (msg.view) setViewState(msg.view)
+    if (msg.facing) setFacing(msg.facing)
+    if (msg.source) {
+      setSession({
+        source: msg.source,
+        backend: msg.backend ?? 'blazepose',
+        modelLoaded: msg.model_loaded ?? false,
+      })
+    }
+  }, [])
 
-  const applyMessage = useCallback(
+  /**
+   * Apply every metrics message received since the last flush. All messages
+   * feed history / recording (so single-frame foot contacts are never lost);
+   * only the newest drives the live view.
+   */
+  const flush = useCallback(() => {
+    flushScheduled.current = false
+    const batch = queueRef.current
+    queueRef.current = []
+    if (!batch.length) return
+
+    const last = batch[batch.length - 1]
+    const m = last.metrics!
+    setLatest(m)
+    setViewState(last.view ?? m.view ?? 'side')
+    if (last.frame_width && last.frame_height) {
+      setFrameWidth(last.frame_width)
+      setFrameHeight(last.frame_height)
+    }
+    if (last.facing) setFacing(last.facing)
+    if (last.cm_per_px != null) setCmPerPx(last.cm_per_px)
+    if (last.processing_fps != null) setProcessingFps(last.processing_fps)
+    setFit(last.fit ?? null)
+
+    const withFrame = [...batch].reverse().find((msg) => msg.frame)
+    if (!previewRef.current) setFrameDataUrl(null)
+    else if (withFrame?.frame) setFrameDataUrl(toDataUrl(withFrame.frame))
+
+    const metrics = batch.map((msg) => msg.metrics!)
+    setCadenceHistory((prev) =>
+      capped(
+        prev,
+        metrics.flatMap((g) => (g.cadence_spm != null ? [{ t: g.timestamp_secs, spm: g.cadence_spm }] : [])),
+        historyLimit,
+      ),
+    )
+    setMetricHistory((prev) => capped(prev, metrics.map(metricHistoryFromGait), historyLimit))
+
+    if (!recordingRef.current) return
+    const added: RecordedFrame[] = []
+    const contacts: number[] = []
+    for (const msg of batch) {
+      const g = msg.metrics!
+      const start = (recordStartRef.current ??= g.timestamp_secs)
+      if (g.timestamp_secs - start >= MAX_RECORD_SECS) {
+        recordingRef.current = false
+        setRecording(false)
+        break
+      }
+      // Carry the latest JPEG forward so slow-mo playback never blanks between previews.
+      if (previewRef.current && msg.frame) lastImageRef.current = toDataUrl(msg.frame)
+      if (g.left_foot_strike || g.right_foot_strike) {
+        contacts.push(recordedRef.current.length + added.length)
+      }
+      added.push({ metrics: g, frameDataUrl: previewRef.current ? lastImageRef.current : undefined })
+    }
+    if (added.length) {
+      recordedRef.current = recordedRef.current.concat(added)
+      setRecorded(recordedRef.current)
+    }
+    if (contacts.length) setContactFrames((prev) => prev.concat(contacts))
+  }, [historyLimit])
+
+  const enqueue = useCallback(
     (msg: MetricsMessage) => {
-      if (msg.type === 'session') {
-        if (msg.view) setViewState(msg.view)
-        if (msg.facing) setFacing(msg.facing)
-        return
-      }
-      if (msg.type === 'fit_summary') {
-        if (msg.summary) setFitSummary(msg.summary)
-        return
-      }
-
-      const m = msg.metrics
-      if (!m) return
-      setLatest(m)
-      if (msg.view) setViewState(msg.view)
-      else if (m.view) setViewState(m.view)
-      if (msg.frame_width && msg.frame_height) {
-        setFrameWidth(msg.frame_width)
-        setFrameHeight(msg.frame_height)
-      }
-      if (msg.facing) setFacing(msg.facing)
-      if (msg.cm_per_px != null) setCmPerPx(msg.cm_per_px)
-      if (msg.fit) setFit(msg.fit)
-      if (previewRef.current && msg.frame) {
-        const dataUrl = msg.frame.startsWith('data:')
-          ? msg.frame
-          : `data:image/jpeg;base64,${msg.frame}`
-        setFrameDataUrl(dataUrl)
-      } else if (!previewRef.current) {
-        setFrameDataUrl(null)
-      }
-
-      setHistory((prev) => {
-        const next = [...prev, m]
-        return next.length > historyLimit ? next.slice(next.length - historyLimit) : next
-      })
-
-      if (m.cadence_spm != null) {
-        setCadenceHistory((prev) => {
-          const next = [...prev, { t: m.timestamp_secs, spm: m.cadence_spm! }]
-          return next.length > historyLimit ? next.slice(next.length - historyLimit) : next
-        })
-      }
-
-      setMetricHistory((prev) => {
-        const next = [...prev, metricHistoryFromGait(m)]
-        return next.length > historyLimit ? next.slice(next.length - historyLimit) : next
-      })
-
-      if (recordingRef.current) {
-        const start = recordStartRef.current ?? m.timestamp_secs
-        recordStartRef.current = start
-        if (m.timestamp_secs - start >= MAX_RECORD_SECS) {
-          recordingRef.current = false
-          setRecording(false)
-        } else {
-          setRecorded((prev) => {
-            const frame: RecordedFrame = {
-              metrics: m,
-              frameDataUrl:
-                previewRef.current && msg.frame
-                  ? msg.frame.startsWith('data:')
-                    ? msg.frame
-                    : `data:image/jpeg;base64,${msg.frame}`
-                  : undefined,
-            }
-            const next = [...prev, frame]
-            if (m.left_foot_strike || m.right_foot_strike) {
-              setContactFrames((c) => [...c, next.length - 1])
-            }
-            return next
-          })
-        }
-      }
+      queueRef.current.push(msg)
+      if (flushScheduled.current) return
+      flushScheduled.current = true
+      if (document.hidden) window.setTimeout(flush, HIDDEN_FLUSH_MS)
+      else requestAnimationFrame(flush)
     },
-    [historyLimit],
+    [flush],
   )
 
-  /** Coalesce inbound WS messages to one React update per animation frame (~60 Hz). */
-  const scheduleApply = useCallback(
-    (msg: MetricsMessage) => {
-      pendingMsg.current = msg
-      if (rafPending.current) return
-      rafPending.current = true
-      requestAnimationFrame(() => {
-        rafPending.current = false
-        if (pendingMsg.current) {
-          applyMessage(pendingMsg.current)
-          pendingMsg.current = null
-        }
-      })
-    },
-    [applyMessage],
-  )
+  const clearReconnect = () => {
+    if (reconnectTimer.current != null) {
+      window.clearTimeout(reconnectTimer.current)
+      reconnectTimer.current = null
+    }
+  }
+
+  const openSocket = useCallback(() => {
+    clearReconnect()
+    // `url` is validated by resolveWsUrl, so the constructor does not throw.
+    const ws = new WebSocket(url)
+    wsRef.current = ws
+    // Every handler ignores events from a socket that has since been replaced
+    // (React StrictMode remounts, manual reconnects).
+    const current = () => wsRef.current === ws
+
+    ws.onopen = () => {
+      if (!current()) return
+      backoffRef.current = RECONNECT_MIN_MS
+      setStatus('open')
+      setError(null)
+      setFitSummary(null)
+      // Sync stored privacy preference so the backend stops JPEG encode if off.
+      ws.send(JSON.stringify({ type: 'set_preview', preview: previewRef.current }))
+    }
+    ws.onerror = () => {
+      if (!current()) return
+      setError(`Cannot reach ${url}`)
+    }
+    ws.onclose = () => {
+      if (!current()) return
+      wsRef.current = null
+      setFit(null)
+      if (closedByUserRef.current) {
+        setStatus('closed')
+        return
+      }
+      setStatus('connecting')
+      const delay = backoffRef.current
+      backoffRef.current = Math.min(delay * 2, RECONNECT_MAX_MS)
+      reconnectTimer.current = window.setTimeout(() => reopenRef.current(), delay)
+    }
+    ws.onmessage = (ev) => {
+      if (!current() || typeof ev.data !== 'string') return
+      let msg: MetricsMessage
+      try {
+        msg = JSON.parse(ev.data) as MetricsMessage
+      } catch {
+        return // ignore malformed frames
+      }
+      if (msg.type === 'session') applySession(msg)
+      else if (msg.type === 'fit_summary') setFitSummary(msg.summary ?? null)
+      else if (msg.type === 'gait_metrics' && msg.metrics) enqueue(msg)
+    }
+  }, [applySession, enqueue, url])
+
+  useEffect(() => {
+    reopenRef.current = openSocket
+  }, [openSocket])
 
   const disconnect = useCallback(() => {
-    wsRef.current?.close()
+    closedByUserRef.current = true
+    clearReconnect()
+    const ws = wsRef.current
     wsRef.current = null
+    ws?.close()
     setStatus('closed')
   }, [])
 
   const connect = useCallback(() => {
-    disconnect()
+    closedByUserRef.current = false
+    backoffRef.current = RECONNECT_MIN_MS
+    wsRef.current?.close()
     setError(null)
     setStatus('connecting')
-
-    try {
-      const ws = new WebSocket(url)
-      wsRef.current = ws
-
-      ws.onopen = () => {
-        setStatus('open')
-        // Sync stored privacy preference so the backend stops JPEG encode if off.
-        ws.send(
-          JSON.stringify({ type: 'set_preview', preview: previewRef.current }),
-        )
-      }
-      ws.onerror = () => {
-        setStatus('error')
-        setError(`Failed to connect to ${url}`)
-      }
-      ws.onclose = () => {
-        setStatus('closed')
-        wsRef.current = null
-      }
-      ws.onmessage = (ev) => {
-        try {
-          const raw = typeof ev.data === 'string' ? ev.data : null
-          if (!raw) return
-          const msg = JSON.parse(raw) as MetricsMessage
-          if (msg.type === 'session' || msg.type === 'fit_summary') {
-            applyMessage(msg)
-            return
-          }
-          if (msg.type !== 'gait_metrics' || !msg.metrics) return
-          scheduleApply(msg)
-        } catch {
-          // ignore malformed frames
-        }
-      }
-    } catch (e) {
-      setStatus('error')
-      setError(e instanceof Error ? e.message : 'WebSocket error')
-    }
-  }, [applyMessage, disconnect, scheduleApply, url])
+    openSocket()
+  }, [openSocket])
 
   useEffect(() => {
-    if (autoConnect) connect()
-    return () => disconnect()
-  }, [autoConnect, connect, disconnect])
+    if (!autoConnect) return
+    closedByUserRef.current = false
+    openSocket()
+    return () => {
+      closedByUserRef.current = true
+      clearReconnect()
+      const ws = wsRef.current
+      wsRef.current = null
+      ws?.close()
+    }
+  }, [autoConnect, openSocket])
+
+  const send = (payload: object) => {
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload))
+  }
 
   const setView = useCallback((next: CameraView) => {
     setViewState(next)
-    const ws = wsRef.current
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'set_view', view: next }))
-    }
+    send({ type: 'set_view', view: next })
   }, [])
 
   const setPreviewEnabled = useCallback((enabled: boolean) => {
@@ -265,34 +325,28 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
       // ignore
     }
     if (!enabled) setFrameDataUrl(null)
-    const ws = wsRef.current
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'set_preview', preview: enabled }))
-    }
+    send({ type: 'set_preview', preview: enabled })
   }, [])
 
-  const startRecording = useCallback(() => {
-    recordingRef.current = true
+  const resetRecording = useCallback((active: boolean) => {
+    recordingRef.current = active
     recordStartRef.current = null
+    recordedRef.current = []
+    lastImageRef.current = undefined
+    setRecording(active)
     setRecorded([])
     setContactFrames([])
-    setRecording(true)
   }, [])
 
+  const startRecording = useCallback(() => resetRecording(true), [resetRecording])
+  const clearRecording = useCallback(() => resetRecording(false), [resetRecording])
   const stopRecording = useCallback(() => {
     recordingRef.current = false
     setRecording(false)
   }, [])
 
-  const clearRecording = useCallback(() => {
-    recordingRef.current = false
-    recordStartRef.current = null
-    setRecording(false)
-    setRecorded([])
-    setContactFrames([])
-  }, [])
-
   return {
+    url,
     status,
     latest,
     frameDataUrl,
@@ -302,9 +356,10 @@ export function useGaitStream(options: GaitStreamOptions = {}): GaitStreamState 
     previewEnabled,
     facing,
     cmPerPx,
+    processingFps,
+    session,
     fit,
     fitSummary,
-    history,
     cadenceHistory,
     metricHistory,
     recording,

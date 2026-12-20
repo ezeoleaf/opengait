@@ -1,8 +1,3 @@
-import {
-  buildSessionReport,
-  downloadJsonReport,
-  downloadPdfReport,
-} from '../lib/report'
 import type { RecordedFrame } from '../types/gait'
 
 interface ExportReportProps {
@@ -13,7 +8,11 @@ interface ExportReportProps {
 export function ExportReport({ recorded, contactFrames }: ExportReportProps) {
   const disabled = recorded.length === 0
 
-  const onGenerate = (format: 'pdf' | 'json') => {
+  const onGenerate = async (format: 'pdf' | 'json') => {
+    // jsPDF is heavy; load it only when a report is requested.
+    const { buildSessionReport, downloadJsonReport, downloadPdfReport } = await import(
+      '../lib/report'
+    )
     const report = buildSessionReport(recorded, contactFrames)
     if (format === 'pdf') downloadPdfReport(report)
     else downloadJsonReport(report)

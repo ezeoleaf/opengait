@@ -5,7 +5,7 @@
 
 use crate::camera::{CaptureConfig, Frame, FrameSource};
 use anyhow::{bail, Context, Result};
-use std::io::{Read, BufReader};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,7 +16,8 @@ pub struct VideoFileSource {
     child: Child,
     stdout: BufReader<ChildStdout>,
     frame_index: u64,
-    started: Instant,
+    /// Exact source rate (e.g. 29.97); `config.fps` is only the rounded value.
+    fps: f64,
     frame_bytes: usize,
     period: Duration,
     next_due: Instant,
@@ -25,6 +26,7 @@ pub struct VideoFileSource {
 
 #[derive(Debug, Clone)]
 pub struct VideoProbe {
+    /// Display size after applying rotation metadata (what ffmpeg outputs).
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -42,7 +44,7 @@ impl VideoFileSource {
         let probe = probe_video(&path)?;
         let width = probe.width;
         let height = probe.height;
-        let fps = probe.fps.clamp(1.0, 120.0);
+        let fps = probe.fps.clamp(1.0, 240.0);
         let config = CaptureConfig {
             width,
             height,
@@ -54,62 +56,44 @@ impl VideoFileSource {
             .and_then(|n| n.checked_mul(3))
             .context("video frame size overflow")?;
 
+        // ffmpeg auto-rotates phone footage; the probe already swapped
+        // width / height to match. Errors go straight to the terminal.
         let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-            ])
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
             .arg(&path)
             .args([
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-an",
-                "-sn",
-                "pipe:1",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-an", "-sn", "pipe:1",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .context(
                 "failed to start ffmpeg — install ffmpeg and ensure it is on PATH \
                  (macOS: brew install ffmpeg)",
             )?;
 
-        let stdout = child
-            .stdout
-            .take()
-            .context("ffmpeg stdout missing")?;
-        let now = Instant::now();
-        let period = Duration::from_secs_f64(1.0 / fps);
+        let stdout = child.stdout.take().context("ffmpeg stdout missing")?;
 
-        info_open(&path, &probe, realtime);
+        tracing::info!(
+            "video source {} ({}x{} @ {:.3} FPS, realtime={realtime})",
+            path.display(),
+            width,
+            height,
+            fps
+        );
 
         Ok(Self {
             config,
             child,
             stdout: BufReader::with_capacity(frame_bytes.min(1 << 20), stdout),
             frame_index: 0,
-            started: now,
+            fps,
             frame_bytes,
-            period,
-            next_due: now,
+            period: Duration::from_secs_f64(1.0 / fps),
+            next_due: Instant::now(),
             realtime,
         })
     }
-}
-
-fn info_open(path: &Path, probe: &VideoProbe, realtime: bool) {
-    tracing::info!(
-        "video source {} ({}x{} @ {:.2} FPS, realtime={realtime})",
-        path.display(),
-        probe.width,
-        probe.height,
-        probe.fps
-    );
 }
 
 impl FrameSource for VideoFileSource {
@@ -117,7 +101,7 @@ impl FrameSource for VideoFileSource {
         if self.realtime {
             let now = Instant::now();
             if now < self.next_due {
-                std::thread::sleep(self.next_due.saturating_duration_since(now));
+                std::thread::sleep(self.next_due - now);
             }
             self.next_due += self.period;
         }
@@ -126,19 +110,21 @@ impl FrameSource for VideoFileSource {
         match self.stdout.read_exact(&mut data) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                let _ = self.child.wait();
+                let status = self.child.wait()?;
+                if !status.success() && self.frame_index == 0 {
+                    bail!("ffmpeg could not decode the video ({status})");
+                }
                 return Ok(None);
             }
             Err(e) => return Err(e).context("reading ffmpeg RGB frame"),
         }
 
-        let t = self.frame_index as f64 / self.config.fps.max(1) as f64;
         let frame = Frame {
             width: self.config.width,
             height: self.config.height,
             data,
             frame_index: self.frame_index,
-            timestamp: self.started + Duration::from_secs_f64(t),
+            timestamp_secs: self.frame_index as f64 / self.fps,
         };
         self.frame_index += 1;
         Ok(Some(frame))
@@ -175,7 +161,7 @@ fn ensure_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-/// Probe width / height / FPS with ffprobe.
+/// Probe width / height / FPS / rotation with ffprobe.
 pub fn probe_video(path: &Path) -> Result<VideoProbe> {
     let output = Command::new("ffprobe")
         .args([
@@ -184,7 +170,7 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate",
+            "stream=width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:stream_side_data=rotation",
             "-of",
             "json",
         ])
@@ -217,29 +203,48 @@ fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoProbe> {
         .get("height")
         .and_then(|h| h.as_u64())
         .context("ffprobe: missing height")? as u32;
-    let rate = stream
-        .get("avg_frame_rate")
-        .or_else(|| stream.get("r_frame_rate"))
-        .and_then(|r| r.as_str())
-        .unwrap_or("30/1");
-    let fps = parse_rate(rate).unwrap_or(30.0);
     if width == 0 || height == 0 {
         bail!("ffprobe returned zero-sized frame");
     }
+    // avg_frame_rate is "0/0" for some containers; fall back to r_frame_rate.
+    let fps = ["avg_frame_rate", "r_frame_rate"]
+        .iter()
+        .filter_map(|k| stream.get(*k).and_then(|r| r.as_str()).and_then(parse_rate))
+        .find(|&f| f > 0.0)
+        .unwrap_or(30.0);
+
+    // Phone clips store portrait orientation as metadata: either the legacy
+    // `rotate` tag or a display-matrix side-data `rotation`.
+    let rotation = stream
+        .get("side_data_list")
+        .and_then(|l| l.as_array())
+        .and_then(|l| l.iter().find_map(|sd| sd.get("rotation")?.as_f64()))
+        .or_else(|| {
+            stream
+                .get("tags")
+                .and_then(|t| t.get("rotate"))
+                .and_then(|r| r.as_str())
+                .and_then(|r| r.parse().ok())
+        })
+        .unwrap_or(0.0);
+    let quarter_turn = (rotation.round() as i64).rem_euclid(180) == 90;
+    let (width, height) = if quarter_turn {
+        (height, width)
+    } else {
+        (width, height)
+    };
     Ok(VideoProbe { width, height, fps })
 }
 
 fn parse_rate(s: &str) -> Option<f64> {
-    if let Some((a, b)) = s.split_once('/') {
-        let num: f64 = a.parse().ok()?;
-        let den: f64 = b.parse().ok()?;
-        if den == 0.0 {
-            return None;
+    let rate = match s.split_once('/') {
+        Some((a, b)) => {
+            let den: f64 = b.parse().ok()?;
+            (den != 0.0).then_some(a.parse::<f64>().ok()? / den)?
         }
-        Some(num / den)
-    } else {
-        s.parse().ok()
-    }
+        None => s.parse().ok()?,
+    };
+    (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
 #[cfg(test)]
@@ -251,6 +256,7 @@ mod tests {
         assert!((parse_rate("30000/1001").unwrap() - 29.97).abs() < 0.01);
         assert!((parse_rate("60/1").unwrap() - 60.0).abs() < 1e-6);
         assert!((parse_rate("24").unwrap() - 24.0).abs() < 1e-6);
+        assert!(parse_rate("0/0").is_none());
     }
 
     #[test]
@@ -264,5 +270,30 @@ mod tests {
         assert_eq!(p.width, 1280);
         assert_eq!(p.height, 720);
         assert!((p.fps - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn portrait_phone_clip_swaps_dimensions() {
+        // iPhone portrait: coded 1920×1080 with a −90° display matrix.
+        let json = br#"{
+          "streams": [{
+            "width": 1920, "height": 1080,
+            "avg_frame_rate": "0/0", "r_frame_rate": "60/1",
+            "side_data_list": [{"side_data_type": "Display Matrix", "rotation": -90}]
+          }]
+        }"#;
+        let p = parse_ffprobe_json(json).unwrap();
+        assert_eq!((p.width, p.height), (1080, 1920));
+        assert!((p.fps - 60.0).abs() < 1e-6);
+
+        let legacy = br#"{"streams": [{"width": 640, "height": 480, "avg_frame_rate": "25/1",
+          "tags": {"rotate": "270"}}]}"#;
+        let p = parse_ffprobe_json(legacy).unwrap();
+        assert_eq!((p.width, p.height), (480, 640));
+
+        let upside_down = br#"{"streams": [{"width": 640, "height": 480, "avg_frame_rate": "25/1",
+          "side_data_list": [{"rotation": 180}]}]}"#;
+        let p = parse_ffprobe_json(upside_down).unwrap();
+        assert_eq!((p.width, p.height), (640, 480));
     }
 }

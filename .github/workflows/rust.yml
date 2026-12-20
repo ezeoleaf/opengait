@@ -1,4 +1,4 @@
-name: Rust
+name: CI
 
 on:
   push:
@@ -10,13 +10,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-
+  rust:
     runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        # `camera` needs platform capture libraries, so CI covers the default
+        # build and the ONNX backends.
+        features: [ "", "onnx" ]
     steps:
     - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.features }}
+    - name: Format
+      if: matrix.features == ''
+      run: cargo fmt --check
+    - name: Clippy
+      run: cargo clippy --all-targets --features "${{ matrix.features }}" -- -D warnings
+    - name: Test
+      run: cargo test --features "${{ matrix.features }}"
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: web/package-lock.json
+    - run: npm ci
+    - run: npm run lint -- --deny-warnings
+    - run: npm run build

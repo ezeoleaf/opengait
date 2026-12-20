@@ -63,11 +63,16 @@ pub enum CocoLandmark {
 
 /// Map 17 COCO keypoints into a 33-slot BlazePose-compatible buffer.
 ///
-/// Unmapped BlazePose slots (face mesh extras, hands detail, feet) stay at
-/// zero confidence so gait metrics that need heels/toes fall back gracefully.
+/// Unmapped BlazePose slots (face mesh extras, hands detail, heels / toes) stay
+/// at zero confidence. Feet are deliberately not synthesised from the ankles:
+/// fake toe points would bias facing inference toward +X.
 pub fn coco17_to_blazepose33(coco: &[Keypoint]) -> Vec<Keypoint> {
     let mut out = vec![Keypoint::new(0.0, 0.0, 0.0); 33];
-    let get = |i: CocoLandmark| coco.get(i as usize).copied().unwrap_or(Keypoint::new(0.0, 0.0, 0.0));
+    let get = |i: CocoLandmark| {
+        coco.get(i as usize)
+            .copied()
+            .unwrap_or(Keypoint::new(0.0, 0.0, 0.0))
+    };
 
     out[Landmark::Nose as usize] = get(CocoLandmark::Nose);
     out[Landmark::LeftShoulder as usize] = get(CocoLandmark::LeftShoulder);
@@ -83,20 +88,6 @@ pub fn coco17_to_blazepose33(coco: &[Keypoint]) -> Vec<Keypoint> {
     out[Landmark::LeftAnkle as usize] = get(CocoLandmark::LeftAnkle);
     out[Landmark::RightAnkle as usize] = get(CocoLandmark::RightAnkle);
 
-    // Approximate heels / foot index from ankles (no dedicated COCO points).
-    let la = get(CocoLandmark::LeftAnkle);
-    let ra = get(CocoLandmark::RightAnkle);
-    if la.confidence > 0.0 {
-        out[Landmark::LeftHeel as usize] = Keypoint::new(la.x - 4.0, la.y + 4.0, la.confidence * 0.7);
-        out[Landmark::LeftFootIndex as usize] =
-            Keypoint::new(la.x + 8.0, la.y + 2.0, la.confidence * 0.7);
-    }
-    if ra.confidence > 0.0 {
-        out[Landmark::RightHeel as usize] = Keypoint::new(ra.x - 4.0, ra.y + 4.0, ra.confidence * 0.7);
-        out[Landmark::RightFootIndex as usize] =
-            Keypoint::new(ra.x + 8.0, ra.y + 2.0, ra.confidence * 0.7);
-    }
-
     out
 }
 
@@ -106,9 +97,18 @@ mod tests {
 
     #[test]
     fn parse_backends() {
-        assert_eq!(PoseBackendKind::parse("blazepose"), Some(PoseBackendKind::BlazePose));
-        assert_eq!(PoseBackendKind::parse("MoveNet"), Some(PoseBackendKind::MoveNet));
-        assert_eq!(PoseBackendKind::parse("yolov8"), Some(PoseBackendKind::YoloPose));
+        assert_eq!(
+            PoseBackendKind::parse("blazepose"),
+            Some(PoseBackendKind::BlazePose)
+        );
+        assert_eq!(
+            PoseBackendKind::parse("MoveNet"),
+            Some(PoseBackendKind::MoveNet)
+        );
+        assert_eq!(
+            PoseBackendKind::parse("yolov8"),
+            Some(PoseBackendKind::YoloPose)
+        );
         assert_eq!(PoseBackendKind::parse("nope"), None);
     }
 
@@ -121,7 +121,8 @@ mod tests {
         let bp = coco17_to_blazepose33(&coco);
         assert_eq!(bp[Landmark::LeftHip as usize].x, 10.0);
         assert_eq!(bp[Landmark::RightHip as usize].x, 30.0);
-        assert!(bp[Landmark::LeftHeel as usize].confidence > 0.0);
+        assert_eq!(bp[Landmark::LeftAnkle as usize].y, 80.0);
+        assert_eq!(bp[Landmark::LeftHeel as usize].confidence, 0.0);
         assert_eq!(bp.len(), 33);
     }
 }

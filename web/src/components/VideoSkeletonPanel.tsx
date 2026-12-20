@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import type { GaitMetrics } from '../types/gait'
 import { drawSkeletonOverlay } from '../lib/skeleton'
 
@@ -10,6 +10,8 @@ interface VideoSkeletonPanelProps {
   previewEnabled?: boolean
   sourceWidth?: number
   sourceHeight?: number
+  /** Centered message when there is nothing to draw yet (e.g. backend offline). */
+  hint?: ReactNode
 }
 
 /**
@@ -23,6 +25,7 @@ export function VideoSkeletonPanel({
   previewEnabled = true,
   sourceWidth = 1280,
   sourceHeight = 720,
+  hint,
 }: VideoSkeletonPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -31,9 +34,12 @@ export function VideoSkeletonPanel({
   const srcRef = useRef({ w: sourceWidth, h: sourceHeight })
   const sizeRef = useRef({ w: 1, h: 1, dpr: 1 })
 
-  metricsRef.current = metrics
-  frameRef.current = frameDataUrl
-  srcRef.current = { w: sourceWidth, h: sourceHeight }
+  // The RAF loop reads the latest props through refs; sync them after each render.
+  useEffect(() => {
+    metricsRef.current = metrics
+    frameRef.current = frameDataUrl
+    srcRef.current = { w: sourceWidth, h: sourceHeight }
+  })
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -92,6 +98,11 @@ export function VideoSkeletonPanel({
       }
 
       if (m?.landmarks?.length || m?.roi) {
+        // Same "contain" fit as the <img>, so portrait clips stay aligned.
+        const fit = Math.min(w / src.w, h / src.h)
+        const fw = src.w * fit
+        const fh = src.h * fit
+        ctx.setTransform(dpr, 0, 0, dpr, ((w - fw) / 2) * dpr, ((h - fh) / 2) * dpr)
         const over =
           m.left_overstride?.ankle_hip_delta_x ?? m.right_overstride?.ankle_hip_delta_x ?? null
         drawSkeletonOverlay(
@@ -112,8 +123,8 @@ export function VideoSkeletonPanel({
             roi: m.roi,
             showRoi: true,
           },
-          w,
-          h,
+          fw,
+          fh,
         )
       }
 
@@ -146,6 +157,12 @@ export function VideoSkeletonPanel({
       ) : null}
 
       <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
+
+      {!metrics && hint ? (
+        <div className="absolute inset-0 flex items-center justify-center p-6 text-center font-mono text-sm text-mute">
+          {hint}
+        </div>
+      ) : null}
 
       <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2">
         <span
